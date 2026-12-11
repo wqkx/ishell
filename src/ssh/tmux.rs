@@ -262,8 +262,9 @@ pub fn reattach_decision(code: i32, stderr: &str) -> Reattach {
 /// - `error connecting to <socket> (No such file or directory)`：socket 不存在——从没起过 server，
 ///   或服务器重启过（/tmp 清空）。**已知局限**：server 活着、只是 socket 文件被删了（例如 /tmp 被定期
 ///   清理）时，tmux 报的是同一句话，客户端这边分不出来（实测 3.2a；给 server 发 SIGUSR1 会重建 socket）。
-/// - `failed to connect to server: No such file or directory` / `Connection refused`：tmux 2.1 在没有
-///   server 或残留死 socket 时的写法（2.2 起才改用 `no server running on` / `error connecting to`）。
+///
+/// 不认 `failed to connect to server: …`：那是 1.9 / 2.0 的写法（源码核对；2.1 起就是上面两句），
+/// 低于 `MIN_VERSION`，版本探测时已经拒绝，走不到这里。
 ///
 /// 其它一律不算，例如实测的 `directory … has unsafe permissions`（会话照样活着）。认不出的原话只会让
 /// 调用方报「检查失败」并原样显示 tmux 的报错，不会把活着的会话说成不在了。
@@ -274,8 +275,6 @@ pub fn says_no_such_session(stderr: &str) -> bool {
             || l == "no current session"
             || l.starts_with("no server running on ")
             || (l.starts_with("error connecting to ") && l.ends_with("(No such file or directory)"))
-            || (l.starts_with("failed to connect to server: ")
-                && (l.ends_with("No such file or directory") || l.ends_with("Connection refused")))
     })
 }
 
@@ -683,21 +682,9 @@ mod tests {
         for err in GONE_3_2A {
             assert_eq!(reattach_decision(1, err), Reattach::Gone, "{err}");
         }
-        // 只有源码依据、没有实测的旧写法（tmux 2.1）
+        // 只有源码依据、没有实测的两种旧写法（tmux 2.1）
         assert_eq!(reattach_decision(1, "can't find session ishell-0123abcd"), Reattach::Gone);
         assert_eq!(reattach_decision(1, "no current session"), Reattach::Gone);
-        assert_eq!(
-            reattach_decision(1, "failed to connect to server: No such file or directory"),
-            Reattach::Gone
-        );
-        assert_eq!(
-            reattach_decision(1, "failed to connect to server: Connection refused"),
-            Reattach::Gone
-        );
-        assert!(matches!(
-            reattach_decision(1, "failed to connect to server: Permission denied"),
-            Reattach::Failed(_)
-        ));
         // .bashrc 往 stderr 打了别的字也不影响
         assert_eq!(
             reattach_decision(1, "bashrc: warning\ncan't find session: ishell-0123abcd\n"),
@@ -759,15 +746,6 @@ mod tests {
         for err in GONE_3_2A {
             assert_eq!(list_verdict(1, "", err).unwrap(), Vec::new(), "{err}");
         }
-        assert_eq!(
-            list_verdict(1, "", "failed to connect to server: No such file or directory").unwrap(),
-            Vec::new(),
-            "tmux 2.1 没起 server 时应视为没有可接回会话（随后新建），不能报错停住"
-        );
-        assert!(
-            list_verdict(1, "", "failed to connect to server: Permission denied").is_err(),
-            "权限被拒不是没有 server"
-        );
         let e = list_verdict(1, "", ALIVE_BUT_EXIT_1_3_2A).unwrap_err();
         assert!(e.contains("unsafe permissions"), "{e}");
         assert!(list_verdict(127, "", "sh: tmux: not found").is_err());

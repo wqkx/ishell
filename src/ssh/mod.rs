@@ -600,18 +600,18 @@ pub async fn run(
         cmd_prelude = tmux::drop_typeahead(cmd_prelude);
     }
 
-    // 跟踪 ExitStatus / Eof / Close 顺序：OpenSSH 可能先发 Eof 再发 ExitStatus，
-    // 不能在没等到退出码的 Eof 处立刻 break（否则 tmux 脱离 / 被踢下线会误判成断网自动重连）。
+    // 交互通道什么时候算结束、结束时有没有退出码：全由 ShellCloseState 判断（见其文档），
+    // 主循环只把每条通道消息交给它、按结论收尾。
     let mut shell_close = ShellCloseState::default();
-    let mut eof_deadline: Option<tokio::time::Instant> = None;
 
     // 4) 主循环：转发终端数据、处理 UI 指令
     loop {
+        let eof_deadline = shell_close.eof_deadline();
         tokio::select! {
-            // 收到 Eof 却还没拿到 ExitStatus 时最多等 1 秒，兜底只发 Eof 不发 Close 的服务端。
+            // 收到 Eof 而退出码未到：等到时限仍没来，按没有退出码收尾。
             () = async {
                 match eof_deadline {
-                    Some(t) => tokio::time::sleep_until(t).await,
+                    Some(t) => tokio::time::sleep_until(tokio::time::Instant::from_std(t)).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
@@ -651,7 +651,7 @@ pub async fn run(
                 }
             }
             msg = shell.wait() => {
-                match msg {
+                match &msg {
                     Some(ChannelMsg::Data { data }) => {
                         sink.send(WorkerEvent::TerminalData(data.to_vec()));
                     }
@@ -662,36 +662,17 @@ pub async fn run(
                         // exit N：shell 死了，排队的哨兵永远不会打印。把退出码带给 UI，
                         // 让它给挂起的 AI 运行一个 finished=true + 真实退出码的收尾，
                         // 而不是等随后的 EOF 落成一句笼统的「远程关闭了会话」。
-                        sink.send(WorkerEvent::ShellExited(exit_status as i32));
-                        if shell_close.on_exit_status() {
-                            sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
-                                true,
-                                tmux_name.is_some(),
-                            )));
-                            break;
-                        }
-                    }
-                    Some(ChannelMsg::Eof) => {
-                        // ExitStatus 已先到达则立刻结束；否则留短窗口等迟到的 ExitStatus / Close。
-                        if shell_close.on_eof() {
-                            sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
-                                true,
-                                tmux_name.is_some(),
-                            )));
-                            break;
-                        }
-                        eof_deadline.get_or_insert_with(|| {
-                            tokio::time::Instant::now() + Duration::from_secs(1)
-                        });
-                    }
-                    Some(ChannelMsg::Close) | None => {
-                        sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
-                            shell_close.exited,
-                            tmux_name.is_some(),
-                        )));
-                        break;
+                        // 必须先于下面的 Disconnected 发出。
+                        sink.send(WorkerEvent::ShellExited(*exit_status as i32));
                     }
                     _ => {}
+                }
+                if let Some(exited) = shell_close.on_msg(msg.as_ref(), std::time::Instant::now()) {
+                    sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
+                        exited,
+                        tmux_name.is_some(),
+                    )));
+                    break;
                 }
             }
             cmd = async {
@@ -1620,21 +1601,43 @@ Encrypted: no
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// **门禁：`Eof` 先于 `ExitStatus` 到达时不能提前退出，否则漏掉退出码，tmux 脱离或被强制接入
-    /// 踢下线后会被误判成断网并自动重连。**
+    /// **门禁：`Eof` 先于 `ExitStatus` 到达时不能在 Eof 处收尾，否则漏掉退出码，用户敲 `exit`、tmux 脱离
+    /// 或被强制接入踢下线后会被误判成断网并自动重连。** 主循环的收尾判断全在 `ShellCloseState::on_msg`
+    /// 里，这里喂的是真实的 `ChannelMsg` 序列。
     #[test]
     fn eof_before_exit_status_waits_for_exit_code() {
-        // 正常顺序：ExitStatus → Eof（Eof 立刻收尾）
-        let mut s = super::ShellCloseState::default();
-        assert!(!s.on_exit_status(), "只收到 ExitStatus 时等通道结束，不提前断");
-        assert!(s.on_eof(), "ExitStatus 已到，Eof 即可立刻收尾");
-        assert!(s.exited);
+        use russh::ChannelMsg;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let exit = ChannelMsg::ExitStatus { exit_status: 0 };
 
-        // 逆序：Eof → ExitStatus（Eof 必须先等，ExitStatus 一到立刻收尾）
-        let mut r = super::ShellCloseState::default();
-        assert!(!r.on_eof(), "还没拿到 ExitStatus，不能在 Eof 处直接 break");
-        assert!(r.on_exit_status(), "Eof 已到，补齐 ExitStatus 后立刻收尾");
-        assert!(r.exited);
+        // 正常顺序：ExitStatus → Eof，Eof 立刻带退出码收尾，不设时限
+        let mut s = super::ShellCloseState::default();
+        assert_eq!(s.on_msg(Some(&exit), t0), None, "只收到退出码时等通道结束，不提前断");
+        assert_eq!(s.on_msg(Some(&ChannelMsg::Eof), t0), Some(true));
+        assert_eq!(s.eof_deadline(), None);
+
+        // 逆序：Eof → ExitStatus。Eof 处不收尾、设时限；其它消息不改状态；退出码一到立刻带退出码收尾
+        let mut s = super::ShellCloseState::default();
+        assert_eq!(s.on_msg(Some(&ChannelMsg::Eof), t0), None, "还没拿到退出码，不能在 Eof 处收尾");
+        assert_eq!(s.eof_deadline(), Some(t0 + super::EOF_EXIT_STATUS_WAIT));
+        assert_eq!(s.on_msg(Some(&ChannelMsg::WindowAdjusted { new_size: 1 }), t0 + ms(10)), None);
+        assert_eq!(s.eof_deadline(), Some(t0 + super::EOF_EXIT_STATUS_WAIT), "其它消息不挪时限");
+        assert_eq!(s.on_msg(Some(&exit), t0 + ms(50)), Some(true));
+
+        // Eof 后退出码一直没来：时限到期或 Close 都按没有退出码收尾
+        let mut s = super::ShellCloseState::default();
+        assert_eq!(s.on_msg(Some(&ChannelMsg::Eof), t0), None);
+        assert!(!s.exited, "时限到期时主循环按 exited=false 收尾");
+        assert_eq!(s.on_msg(Some(&ChannelMsg::Close), t0 + ms(20)), Some(false));
+
+        // 退出码先到再 Close：带退出码；只有 Close / 通道直接关闭（断网）：没有退出码
+        let mut s = super::ShellCloseState::default();
+        assert_eq!(s.on_msg(Some(&exit), t0), None);
+        assert_eq!(s.on_msg(Some(&ChannelMsg::Close), t0), Some(true));
+        assert_eq!(super::ShellCloseState::default().on_msg(Some(&ChannelMsg::Close), t0), Some(false));
+        assert_eq!(super::ShellCloseState::default().on_msg(None, t0), Some(false));
 
         // 文案随 exited + in_tmux 切换
         let tmux_msg = super::shell_disconnect_reason(true, true);
@@ -1644,24 +1647,47 @@ Encrypted: no
     }
 }
 
-/// 跟踪交互通道的 `ExitStatus` / `Eof` 到达顺序（见主循环 `shell.wait()`）。
+/// 收到 `Eof` 而退出码还没到时，最多再等多久；到期按没有退出码收尾。
+const EOF_EXIT_STATUS_WAIT: Duration = Duration::from_secs(1);
+
+/// 交互通道什么时候算结束、结束时有没有拿到退出码。主循环把 `shell.wait()` 的**每条**消息都交给
+/// [`Self::on_msg`]，自己不再判断 Eof / Close——收尾规则只在这一处，测试测到的就是主循环做的。
+///
+/// SSH 协议没规定 exit-status 与 EOF 的先后（`exec_capture_bytes` 也因此读到通道关闭为止）。在 Eof 处
+/// 直接收尾会漏掉迟到的退出码：用户敲 `exit`、tmux 脱离或被强制接入踢下线，都会被当成断网而自动重连。
+/// 但 Eof 之后也不能无限等：万一服务端之后什么都不发，标签不能就此挂住，所以只等
+/// [`EOF_EXIT_STATUS_WAIT`]。
 #[derive(Default)]
 struct ShellCloseState {
+    /// 收到过 `ExitStatus`。
     exited: bool,
-    eof_seen: bool,
+    /// 收到 `Eof` 而退出码未到时，等到哪一刻为止。
+    eof_deadline: Option<std::time::Instant>,
 }
 
 impl ShellCloseState {
-    /// 收到 `ExitStatus`：若此前已收到 `Eof`，退出码已补齐，返回 `true` 立刻收尾。
-    fn on_exit_status(&mut self) -> bool {
-        self.exited = true;
-        self.eof_seen
+    /// 喂一条通道消息（`None` = 通道已关闭）。`Some(收到过退出码)` 表示该收尾了，调用方据此选断开文案；
+    /// `None` 表示继续。数据等其它消息不改状态。
+    fn on_msg(&mut self, msg: Option<&ChannelMsg>, now: std::time::Instant) -> Option<bool> {
+        match msg {
+            Some(ChannelMsg::ExitStatus { .. }) => {
+                self.exited = true;
+                // Eof 已先到：退出码补齐了，立刻收尾；否则等随后的 Eof / Close。
+                self.eof_deadline.is_some().then_some(true)
+            }
+            Some(ChannelMsg::Eof) if self.exited => Some(true),
+            Some(ChannelMsg::Eof) => {
+                self.eof_deadline.get_or_insert(now + EOF_EXIT_STATUS_WAIT);
+                None
+            }
+            Some(ChannelMsg::Close) | None => Some(self.exited),
+            Some(_) => None,
+        }
     }
 
-    /// 收到 `Eof`：若此前已收到 `ExitStatus`，返回 `true` 立刻收尾；否则等 `ExitStatus` / `Close`。
-    fn on_eof(&mut self) -> bool {
-        self.eof_seen = true;
-        self.exited
+    /// 主循环定时分支等到的时刻：只在收到 Eof、退出码未到时才有。到期时 `exited` 必为 `false`。
+    fn eof_deadline(&self) -> Option<std::time::Instant> {
+        self.eof_deadline
     }
 }
 
