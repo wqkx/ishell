@@ -394,6 +394,8 @@ impl eframe::App for App {
 impl App {
     /// 每帧的实际绘制：所有面板通过 `show_inside` 嵌入根 `ui`。
     fn ui_impl(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // ISHELL_CRASH_TEST=1 时故意制造一次访问违例（仅 Windows x86_64，验证原生崩溃记录）
+        crate::crash_native::crash_test_hook();
         // 恢复提示必须画在**这里**（catch_unwind 里面、且在任何面板打开之前），不能画在
         // 外层 catch 之后：那时 egui 的 pass 状态是半截的（panic 从某个面板/弹窗的闭包里
         // 展开出来，area/panel 没收尾），在上面再开一个 Window 有可能二次 panic——而二次

@@ -151,11 +151,136 @@ fn append_crash_log(loc: &str, thread: &str, msg: &str) {
     let Some(mut f) = open_private_append(&path) else {
         return;
     };
-    let _ = writeln!(
-        f,
-        "\n=== ishell {} panic ===\nlocation: {loc}\nthread:   {thread}\nmessage:  {msg}\n{bt}",
-        crate::version::VERSION
-    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = f.write_all(panic_entry(std::process::id(), now, loc, thread, msg, &bt).as_bytes());
+}
+
+/// 一条 panic 记录的全文。pid + time：下次启动时按「哪个进程、在它启动之后」把这条记录对回那次
+/// 异常退出（见 [`summary_in`]；两边的字段名靠往返测试钉住）。
+fn panic_entry(
+    pid: u32,
+    now: u64,
+    loc: &str,
+    thread: &str,
+    msg: &str,
+    bt: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "\n=== ishell {} panic ===\npid:      {pid}\ntime:     {}\nlocation: {loc}\nthread:   {thread}\nmessage:  {msg}\n{bt}\n",
+        crate::version::VERSION,
+        utc_string(now),
+    )
+}
+
+/// 公历日期 ↔ 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil / civil_from_days）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = (if y >= 0 { y } else { y - 399 }) / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = yoe as i64 + era * 400;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Unix 秒 → `YYYY-MM-DD hh:mm:ss UTC`（与原生崩溃记录的 `time:` 同一格式）。
+pub(crate) fn utc_string(secs: u64) -> String {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// [`utc_string`] 的逆运算。格式不对返回 `None`。
+pub(crate) fn parse_utc(s: &str) -> Option<u64> {
+    let s = s.trim().strip_suffix(" UTC")?;
+    let (date, time) = s.split_once(' ')?;
+    let mut dp = date.split('-').map(str::parse::<u32>);
+    let (y, m, d) = (dp.next()?.ok()?, dp.next()?.ok()?, dp.next()?.ok()?);
+    let mut tp = time.split(':').map(str::parse::<u64>);
+    let (hh, mi, ss) = (tp.next()?.ok()?, tp.next()?.ok()?, tp.next()?.ok()?);
+    if dp.next().is_some() || tp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(i64::from(y), m, d);
+    u64::try_from(days).ok().map(|days| days * 86_400 + hh * 3600 + mi * 60 + ss)
+}
+
+/// crash.log 里某次运行留下的最后一条记录（给「上次没有正常退出」的弹框用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrashSummary {
+    /// 原生崩溃：`code` 是异常码那一行（含名字与访问地址），`at` 是出错位置（模块+偏移）。
+    Native { code: String, at: String },
+    /// Rust panic：位置与消息首行（截断）。被 `catch_unwind` 接住的 panic 也在这里——它不一定是
+    /// 那次退出的原因，所以界面上的措辞是「这次运行的最后一条错误记录」。
+    Panic { location: String, message: String },
+}
+
+/// 在 crash.log 文本里找 `pid` 这个进程在 `since`（它的启动时刻，Unix 秒）之后写下的最后一条。
+///
+/// 两个条件缺一不可：Windows 的 pid 很快就会被复用，只认 pid 会把好几天前另一次运行的记录
+/// 安到这次头上。旧版写的记录没有 `pid:`/`time:`，一律不认。
+pub(crate) fn summary_in(log: &str, pid: u32, since: u64) -> Option<CrashSummary> {
+    let mut found = None;
+    for entry in log.split("\n=== ishell ").skip(1) {
+        let mut lines = entry.lines();
+        let head = lines.next().unwrap_or_default();
+        let native = head.ends_with(" native crash ===");
+        if !native && !head.ends_with(" panic ===") {
+            continue;
+        }
+        let field = |name: &str| {
+            entry
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.trim().to_string())
+        };
+        let pid_ok = field("pid:").and_then(|v| v.parse::<u32>().ok()) == Some(pid);
+        let time_ok = field("time:").and_then(|v| parse_utc(&v)).is_some_and(|t| t >= since);
+        if !(pid_ok && time_ok) {
+            continue;
+        }
+        found = Some(if native {
+            CrashSummary::Native {
+                code: field("code:").unwrap_or_default(),
+                at: field("at:").unwrap_or_default(),
+            }
+        } else {
+            let message: String = field("message:").unwrap_or_default().chars().take(200).collect();
+            CrashSummary::Panic {
+                location: field("location:").unwrap_or_default(),
+                message,
+            }
+        });
+    }
+    found
+}
+
+/// 读 crash.log，见 [`summary_in`]。
+pub fn summary_for_pid(pid: u32, since: u64) -> Option<CrashSummary> {
+    let path = crate::store::crash_log_path()?;
+    let text = std::fs::read(&path).ok()?;
+    summary_in(&String::from_utf8_lossy(&text), pid, since)
 }
 
 /// 新一帧起点（`App::logic` 开头调用）：清空上一帧遗留的 `PANICKED_THIS_FRAME`，
@@ -300,6 +425,82 @@ mod tests {
         on_frame_ok();
         assert_eq!(CONSECUTIVE.load(Ordering::Relaxed), 0);
         CONSECUTIVE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn utc_round_trips_and_matches_known_dates() {
+        assert_eq!(utc_string(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_string(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc_string(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        for t in [0u64, 59, 86_399, 951_782_400, 1_700_000_000, 4_102_444_800] {
+            assert_eq!(parse_utc(&utc_string(t)), Some(t), "{t}");
+        }
+        assert_eq!(parse_utc("2026-13-01 00:00:00 UTC"), None);
+        assert_eq!(parse_utc("2026-12-11 08:01:24"), None, "缺 UTC 后缀");
+    }
+
+    const LOG: &str = "\n=== ishell 0.30.4 panic ===\nlocation: src/a.rs:1:1\nthread:   main\nmessage:  old format\n\
+\n=== ishell 0.30.5 panic ===\npid:      36372\ntime:     2026-12-01 01:00:00 UTC\nlocation: src/old.rs:9:9\nthread:   main\nmessage:  same pid, days earlier\n\
+\n=== ishell 0.30.5 panic ===\npid:      36372\ntime:     2026-12-11 08:00:30 UTC\nlocation: src/ui.rs:7:3\nthread:   main\nmessage:  byte index 5 is not a char boundary\nsecond line\n\
+\n=== ishell 0.30.5 native crash ===\npid:      36372\ntime:     2026-12-11 08:01:24 UTC\nthread:   4242\ncode:     0xc0000005 EXCEPTION_ACCESS_VIOLATION (read 0xffffffffffffffff)\nat:       ishell.exe+0x557926\ncaught:   vectored handler\nstack:\n  #00 ishell.exe+0x557926\n\
+\n=== ishell 0.30.5 panic ===\npid:      777\ntime:     2026-12-11 09:00:00 UTC\nlocation: src/b.rs:2:2\nthread:   main\nmessage:  another process\n";
+
+    /// 门禁：按「pid + 在那次启动之后」找最后一条。只认 pid 会把几天前同号进程的记录安到这次头上。
+    #[test]
+    fn the_summary_is_the_last_entry_of_that_run_only() {
+        let started = parse_utc("2026-12-11 08:00:00 UTC").unwrap();
+        assert_eq!(
+            summary_in(LOG, 36372, started),
+            Some(CrashSummary::Native {
+                code: "0xc0000005 EXCEPTION_ACCESS_VIOLATION (read 0xffffffffffffffff)".into(),
+                at: "ishell.exe+0x557926".into(),
+            })
+        );
+        // 同一个 pid，但那次运行是 12-01 启动的、只崩过一次 panic：不能拿到 12-11 的原生崩溃
+        let earlier = parse_utc("2026-12-01 00:59:00 UTC").unwrap();
+        let only_old = LOG.split("\n=== ishell 0.30.5 panic ===\npid:      36372\ntime:     2026-12-11").next().unwrap();
+        assert_eq!(
+            summary_in(only_old, 36372, earlier),
+            Some(CrashSummary::Panic {
+                location: "src/old.rs:9:9".into(),
+                message: "same pid, days earlier".into(),
+            })
+        );
+        // 这次运行（12-11 08:00 启动）之后同 pid 没有记录 → 没有摘要，哪怕更早有同号记录
+        let after = parse_utc("2026-12-11 08:05:00 UTC").unwrap();
+        assert_eq!(summary_in(LOG, 36372, after), None);
+        assert_eq!(summary_in(LOG, 1, 0), None);
+        // panic 记录取消息首行
+        let only_panic = LOG.split("\n=== ishell 0.30.5 native crash").next().unwrap();
+        assert_eq!(
+            summary_in(only_panic, 36372, started),
+            Some(CrashSummary::Panic {
+                location: "src/ui.rs:7:3".into(),
+                message: "byte index 5 is not a char boundary".into(),
+            })
+        );
+    }
+
+    /// 门禁：panic 钩子真正写出的那段文字，启动时的摘要读得出来（写、读两头的字段名不能各改各的）。
+    #[test]
+    fn a_written_panic_entry_is_found_by_the_startup_summary() {
+        let now = parse_utc("2026-12-11 08:30:00 UTC").unwrap();
+        let text = panic_entry(
+            4242,
+            now,
+            "src/app/frame.rs:42:9",
+            "main",
+            "index out of bounds\nsecond line",
+            &"stack backtrace:\n   0: ishell::main",
+        );
+        assert_eq!(
+            summary_in(&text, 4242, now - 60),
+            Some(CrashSummary::Panic {
+                location: "src/app/frame.rs:42:9".into(),
+                message: "index out of bounds".into(),
+            })
+        );
+        assert_eq!(summary_in(&text, 4242, now + 1), None, "那次运行启动之前的记录不算");
     }
 
     /// 「知道了」记的是当时的累计次数，不是一个单向开关：再崩就得再弹。

@@ -104,7 +104,10 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 # Win32_UI_Input_KeyboardAndMouse：GetAsyncKeyState，用来分辨「复制 / 剪切」命令是不是
 # Ctrl+Insert / Shift+Delete 触发的（egui-winit 在 Windows 上把它们并进了 Copy / Cut 事件）。
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse"] }
+# Win32_Security / System_IO / System_Kernel / Diagnostics_Debug / LibraryLoader / SystemInformation /
+# Threading：原生崩溃记录（src/crash_native/win.rs）用到的 CreateFileW、WriteFile、CONTEXT、
+# 向量化异常处理与栈回溯。
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # 本地补丁：修复 glutin 在 macOS 最小化窗口时 make_current 的 .expect panic
 #（编辑器为独立 OS 窗口后，多窗口最小化到 Stage Manager 偶发闪退）。vendor/glutin 为

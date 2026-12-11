@@ -244,6 +244,24 @@ jobs:
           name: ${{ matrix.asset }}.zip
           path: ${{ matrix.asset }}.zip
 
+      # Windows 的符号在 PDB 里（exe 本身不带符号表）：一并附到 Release 上，crash.log 里的原生崩溃记录
+      # 和 WER 转储中的「ishell.exe+偏移」才能解析成函数名。PDB 只认同一次构建的 exe（RSDS GUID 配对），
+      # 事后重编出来的对不上，所以必须在这里留下。找不到就让这一步失败，而不是悄悄发一个没有符号的版本。
+      - name: Bundle Windows PDB
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pdb = "target/${{ matrix.target }}/release/ishell.pdb"
+          if (-not (Test-Path $pdb)) { throw "missing $pdb" }
+          Compress-Archive -Path $pdb -DestinationPath "${{ matrix.asset }}-pdb.zip"
+
+      - name: Upload Windows PDB
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}-pdb.zip
+          path: ${{ matrix.asset }}-pdb.zip
+
       - name: Upload macOS .app
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
