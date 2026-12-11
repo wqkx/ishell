@@ -228,6 +228,9 @@ pub(super) fn cwd_restore_expired(
     until.is_some_and(|t| now >= t)
 }
 
+/// 自动重连的次数上限。
+const MAX_RECONNECT_TRIES: u32 = 5;
+
 /// 断线后是否安排自动重连。抽成纯函数便于钉死「exit 抑制重连」等边界。
 pub(super) fn should_auto_reconnect(
     was_connected: bool,
@@ -235,8 +238,20 @@ pub(super) fn should_auto_reconnect(
     shell_exited: bool,
     reconnect_tries: u32,
 ) -> bool {
-    const MAX_TRIES: u32 = 5;
-    was_connected && !is_local && !shell_exited && reconnect_tries < MAX_TRIES
+    was_connected && !is_local && !shell_exited && reconnect_tries < MAX_RECONNECT_TRIES
+}
+
+/// 不再自动重连时，要不要提示「自动重连已停止（已达 5 次），请手动重新连接」。只在「本该继续重连、
+/// 只因次数用完才停」时提示。远端敲了 exit、tmux 会话不在了 / 远端用不了 tmux（`tmux_halt`）都是
+/// 「重连也没用」的明确结论，各自已经说明了原因；再叠这一句，会引导用户去点必然再次失败的「重连」，
+/// 而不是「新建 tmux 会话」。两个标志分开传，调用方漏不掉其中一个。
+pub(super) fn show_reconnect_cap_notice(
+    was_connected: bool,
+    shell_exited: bool,
+    tmux_halt: bool,
+    reconnect_tries: u32,
+) -> bool {
+    was_connected && !shell_exited && !tmux_halt && reconnect_tries >= MAX_RECONNECT_TRIES
 }
 
 /// 「现在往这个 shell 里替用户敲一行东西安全吗」——「提示符几乎确定闲着」的那套判据。
@@ -1028,6 +1043,18 @@ mod reconnect_gate_tests {
             "从未连上不重连"
         );
         assert!(!should_auto_reconnect(true, false, false, 5), "满 5 次停");
+    }
+
+    /// 门禁：第 5 次重连恰好得到「tmux 会话不在了 / 用不了 tmux」时，不再追加「请手动重新连接」。
+    /// 反向对照：去掉 `!tmux_halt`，这条挂。
+    #[test]
+    fn a_tmux_halt_on_the_last_try_does_not_say_reconnect_manually() {
+        use super::show_reconnect_cap_notice;
+        assert!(show_reconnect_cap_notice(true, false, false, 5), "次数用完：提示");
+        assert!(!show_reconnect_cap_notice(true, false, true, 5), "tmux 会话不在了：不提示");
+        assert!(!show_reconnect_cap_notice(true, true, false, 5), "远端 exit：不提示");
+        assert!(!show_reconnect_cap_notice(true, false, false, 4), "还会重连：不提示");
+        assert!(!show_reconnect_cap_notice(false, false, false, 5), "从未连上：不提示");
     }
 }
 

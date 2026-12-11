@@ -633,7 +633,6 @@ impl Session {
         }
         // 仅对"曾连上又掉线"的会话自动重连，最多 5 次，指数退避。
         // 本机会话不自动重连；远端敲 `exit`（ShellExited 已置位）也不重连——那是明确关闭意图。
-        const MAX_TRIES: u32 = 5;
         if super::session::should_auto_reconnect(
             self.was_connected,
             self.cfg.is_local(),
@@ -649,7 +648,12 @@ impl Session {
                 crate::i18n::Lang::En => format!("reconnect in {secs}s"),
             };
             self.status = format!("{} · {}", self.status, tail);
-        } else if self.was_connected && !self.shell_exited && self.reconnect_tries >= MAX_TRIES {
+        } else if super::session::show_reconnect_cap_notice(
+            self.was_connected,
+            self.shell_exited,
+            self.tmux_halt,
+            self.reconnect_tries,
+        ) {
             let msg = crate::i18n::tr(
                 "自动重连已停止（已达 5 次），请手动重新连接",
                 "Auto-reconnect stopped after 5 tries; reconnect manually",

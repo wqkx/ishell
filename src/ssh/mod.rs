@@ -192,6 +192,14 @@ pub async fn run(
         )
         .await;
         (pty_cols, pty_rows) = size;
+        // 检查期间用户关了标签：不再执行 tmux 命令（否则 new-session 照样在远端建出会话，随即被丢下）。
+        let resolved = resolved.and_then(|r| {
+            if tmux::ui_cancelled_before_shell(&mut cmd_rx, &mut cmd_prelude) {
+                Err(tmux::Stop::Cancelled)
+            } else {
+                Ok(r)
+            }
+        });
         match resolved {
             Ok(r) => Some(r),
             Err(stop) => {
