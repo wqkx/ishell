@@ -191,6 +191,48 @@ impl ConnectForm {
         self.error = None;
     }
 
+    /// 按「连接名 + 主机 + 端口 + 用户名」在已保存连接里找到那一条，生成与**双击连接**完全相同的配置
+    /// （同一个 `load_saved` + `build`，只是在一个临时表单上做，不碰对话框自己的字段）。
+    /// 异常退出后恢复标签用：记录里只有名字，凭据一律回到这里取。
+    ///
+    /// 拒绝的情形与双击相同：密文解不开（要用户重填）、表单校验不过；另加一种：找不到这条连接
+    /// （改了名、删了，或者那个标签当初就是没保存的临时连接）。
+    pub fn config_for_saved(
+        &self,
+        name: &str,
+        host: &str,
+        port: u16,
+        username: &str,
+    ) -> Result<ConnectConfig, String> {
+        let Some(c) = self
+            .saved
+            .iter()
+            .find(|c| c.name == name && c.host == host && c.port == port && c.username == username)
+        else {
+            return Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("已保存连接里找不到「{name}」（{username}@{host}:{port}）"),
+                crate::i18n::Lang::En => {
+                    format!("no saved connection \"{name}\" ({username}@{host}:{port})")
+                }
+            });
+        };
+        // 与双击同一道闸：这次认证用得上、但密文解不开的，拒绝直接连。措辞自己写一句短的——
+        // 双击那条提示要查主密钥状态（会去碰系统钥匙串），恢复弹框里用不着那么细。
+        if !c.blocked_secrets().is_empty() {
+            return Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => {
+                    format!("「{name}」保存的密码或口令解不开，请在连接编辑里重新填写后再连接")
+                }
+                crate::i18n::Lang::En => format!(
+                    "the saved password or passphrase of \"{name}\" cannot be decrypted; re-enter it in the connection editor"
+                ),
+            });
+        }
+        let mut scratch = Self::with_saved(vec![c.clone()]);
+        scratch.load_saved(0);
+        scratch.build()
+    }
+
     pub(super) fn save_current(&mut self) {
         let name = if self.name.trim().is_empty() {
             format!("{}@{}", self.username.trim(), self.host.trim())

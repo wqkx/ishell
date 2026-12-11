@@ -191,6 +191,9 @@ impl App {
         if self.sessions.iter().any(|s| s.connected && s.restore_cwd) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // 异常退出后恢复标签：标签有变化就改写本进程的记录（不变不写）。放在这条路径上是因为
+        // 窗口最小化时 AI 照样能开关会话，记录不能等窗口回来才更新。
+        self.sync_restore_record(ctx);
     }
 
     /// 推进**自动注入**——「重连后恢复工作目录」，以及 AI 专用会话的 OSC 7 / shell 集成片段。

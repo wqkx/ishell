@@ -65,6 +65,13 @@ pub struct ConnectForm {
 
 impl Default for ConnectForm {
     fn default() -> Self {
+        Self::with_saved(store::load())
+    }
+}
+
+impl ConnectForm {
+    /// 用给定的已保存连接列表构造（不读磁盘）。`Default` 读 connections.json 后走这里。
+    pub(crate) fn with_saved(saved: Vec<SavedConnection>) -> Self {
         Self {
             open: false,
             mode: Mode::List,
@@ -91,7 +98,7 @@ impl Default for ConnectForm {
             j_passphrase: String::new(),
             j_auth: AuthKind::Password,
             error: None,
-            saved: store::load(),
+            saved,
             sel: None,
             confirm_delete: None,
             notice: None,

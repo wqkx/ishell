@@ -37,6 +37,7 @@ pub(crate) use mcp_bridge::{
     mcp_remote_enabled, register_session_mcp_key, serve_forwarded, unregister_session_mcp_key,
 };
 mod pending;
+mod restore;
 mod screenshot;
 mod session;
 mod session_events;
@@ -188,6 +189,8 @@ pub struct App {
     /// 上一帧是否实际执行过 `ui()`：仅在 `hidden && !ui_ran_last_frame`（eframe 真正跳过 `ui` 时）
     /// 才于 `logic()` 中计入 `crash::on_frame_ok()`，防止被遮挡但仍跑 `ui()` 的平台清零连续崩溃计数。
     ui_ran_last_frame: bool,
+    /// 异常退出后恢复标签：本进程的标签记录 + 启动时认领到、等用户决定的上次记录（见 `restore`）。
+    restore: restore::Restore,
 }
 
 /// 一条终端通知浮层卡片。
@@ -243,6 +246,10 @@ impl App {
             }
         });
 
+        let logo = std::env::var("ISHELL_LOGO").is_ok() || std::env::var("ISHELL_ICON").is_ok();
+        // 截图 / logo 自检模式不建恢复记录：标签是假的，截图模式还用 process::exit 退出、不走 on_exit。
+        let restore = restore::Restore::start(shot.is_none() && !logo);
+
         let mut app = Self {
             runtime,
             ctx: cc.egui_ctx.clone(),
@@ -289,7 +296,7 @@ impl App {
             demo_gpu: std::env::var("ISHELL_DEMO_GPU").is_ok(),
             demo_net: std::env::var("ISHELL_DEMO_NET").is_ok(),
             shot,
-            logo: std::env::var("ISHELL_LOGO").is_ok() || std::env::var("ISHELL_ICON").is_ok(),
+            logo,
             mcp_rx,
             local_api: local_api::ApiService::new(mcp_tx),
             pending_open_consent: None,
@@ -305,9 +312,14 @@ impl App {
             term_rect: None,
             ime_sticky: None,
             ui_ran_last_frame: false,
+            restore,
         };
 
         app.apply_demo_flags(cc);
+        // 上次异常退出、有东西要问用户：先问，连接框等用户答完（不恢复且没有标签时再弹）。
+        if app.restore.has_offer() {
+            app.connect_form.open = false;
+        }
         app
     }
 }
@@ -370,6 +382,8 @@ impl eframe::App for App {
         for r in self.xfer.relays.drain(..) {
             Self::cleanup_relay_tmp(&r.tmp, r.is_dir);
         }
+        // 正常退出：删掉本进程的标签记录，下次启动不会被当成异常退出。
+        self.finish_restore_record();
     }
 
     /// eframe 0.34 的现代入口。这里只是兜底外壳，真正的绘制在 [`App::ui_impl`]。
@@ -476,6 +490,8 @@ impl App {
         if let Some(cfg) = self.connect_form.show(&ctx) {
             self.spawn_session(cfg);
         }
+        // 上次没有正常退出：问要不要重新打开当时的标签
+        self.restore_dialog(&ctx);
 
         // 3) 左侧操作栏：独立全高区域
         let mut proc_click: Option<(u32, egui::Pos2)> = None;

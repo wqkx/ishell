@@ -14,6 +14,7 @@ mod connections;
 mod crypto;
 mod favorites;
 mod paths;
+mod restore;
 mod settings;
 mod snippets;
 
@@ -26,6 +27,9 @@ pub use connections::{import_ssh_config, load, save, BlockedSecret, SavedConnect
 pub use crypto::{decrypt_secret, encrypt_secret, key_perms_were_loose, key_storage, KeyStorage};
 pub use favorites::{add_favorite, load_favorites, remove_favorite};
 pub use paths::crash_log_path;
+pub use restore::{claim_orphans, LiveRecord, Orphan, TabRecord, TabTarget};
+#[cfg(test)]
+pub(crate) use restore::claim_orphans_in;
 pub use settings::{
     load_ai_notify_mode, load_conflict_policy, load_cursor_line, load_download_dir,
     load_editor_font, load_file_cols, load_force_x11, load_ime_follow_caret, load_lang,
