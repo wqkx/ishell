@@ -137,6 +137,7 @@ impl Session {
                 }
                 WorkerEvent::TmuxChoose(list) => {
                     self.tmux_kill_confirm = None;
+                    self.tmux_pending_pick = None;
                     self.tmux_choice = Some(list);
                     self.status = crate::i18n::tr(
                         "选择要接回的 tmux 会话",
@@ -148,6 +149,7 @@ impl Session {
                     // 记进连接配置：断线重连（`reconnect_session` 用 `cfg` 重启 worker）接回的就是它。
                     self.cfg.tmux = crate::proto::TmuxMode::Attach(name);
                     self.tmux_choice = None;
+                    self.tmux_pending_pick = None;
                     self.tmux_kill_confirm = None;
                     self.tmux_gone = None;
                 }
@@ -156,6 +158,7 @@ impl Session {
                     // 是否新建由用户在断线提示条上决定。
                     self.tmux_halt = true;
                     self.tmux_choice = None;
+                    self.tmux_pending_pick = None;
                     self.tmux_gone = Some(name);
                 }
                 WorkerEvent::TmuxUnavailable(reason) => {
@@ -163,6 +166,7 @@ impl Session {
                     // 这往往发生在后台标签的自动重连里，只写在那个标签的提示条上用户看不见。
                     self.tmux_halt = true;
                     self.tmux_choice = None;
+                    self.tmux_pending_pick = None;
                     self.pending.warn.push(format!("⚠ {reason}"));
                 }
                 WorkerEvent::TmuxKilled(result) => {
@@ -601,6 +605,7 @@ impl Session {
         self.pending_hostkey = None;
         // worker 已经结束：它不会再等选择框的回答。
         self.tmux_choice = None;
+        self.tmux_pending_pick = None;
         self.tmux_kill_confirm = None;
         self.tmux_kill_pending = false;
         self.status = reason;

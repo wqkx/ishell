@@ -35,6 +35,7 @@ impl App {
                     // 冲突策略与模态框遮挡态同步给面板：拖拽移动据此决定撤销栈；模态框打开时屏蔽列表快捷键
                     let policy = self.conflict_policy;
                     let modal_blocked = self.connect_form.open
+                        || self.restore.has_offer()
                         || self.show_close_confirm
                         || self.pending_close_tab.is_some()
                         || self.pending_close_one.is_some()
@@ -42,9 +43,11 @@ impl App {
                         || self.xfer.pending_paste.is_some()
                         || self.xfer.pending_direct_hostkey.is_some()
                         || !self.xfer.pending_direct_fallback.is_empty()
-                        || self.sessions[idx].pending_hostkey.is_some()
-                        || self.sessions[idx].kbd_prompt.is_some()
-                        || self.sessions[idx].tmux_choice.is_some()
+                        || self.sessions.iter().any(|s| {
+                            s.pending_hostkey.is_some()
+                                || s.kbd_prompt.is_some()
+                                || s.tmux_choice.is_some()
+                        })
                         || self.sessions[idx].osc7_confirm;
                     let files = &mut self.sessions[idx].files;
                     files.conflict_policy = policy;

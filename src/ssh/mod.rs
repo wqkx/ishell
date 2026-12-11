@@ -600,12 +600,27 @@ pub async fn run(
         cmd_prelude = tmux::drop_typeahead(cmd_prelude);
     }
 
-    // 收到过退出码：之后的 Eof/Close 是远端进程正常结束，不是断网。
-    let mut shell_exited = false;
+    // 跟踪 ExitStatus / Eof / Close 顺序：OpenSSH 可能先发 Eof 再发 ExitStatus，
+    // 不能在没等到退出码的 Eof 处立刻 break（否则 tmux 脱离 / 被踢下线会误判成断网自动重连）。
+    let mut shell_close = ShellCloseState::default();
+    let mut eof_deadline: Option<tokio::time::Instant> = None;
 
     // 4) 主循环：转发终端数据、处理 UI 指令
     loop {
         tokio::select! {
+            // 收到 Eof 却还没拿到 ExitStatus 时最多等 1 秒，兜底只发 Eof 不发 Close 的服务端。
+            () = async {
+                match eof_deadline {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
+                    shell_close.exited,
+                    tmux_name.is_some(),
+                )));
+                break;
+            }
             // 某个传输结束：腾出名额并尝试启动排队中的任务
             Some(_done_id) = xfer_done_rx.recv() => {
                 xfer_cancels.remove(&_done_id);
@@ -647,26 +662,33 @@ pub async fn run(
                         // exit N：shell 死了，排队的哨兵永远不会打印。把退出码带给 UI，
                         // 让它给挂起的 AI 运行一个 finished=true + 真实退出码的收尾，
                         // 而不是等随后的 EOF 落成一句笼统的「远程关闭了会话」。
-                        //
-                        // 依赖「它排在 Eof/Close 之前到达」——SSH 协议里 exit-status 是关通道
-                        // 前发的，实测也如此。万一顺序反了（或对端根本不发 exit-status），
-                        // 下面的 Eof 分支会 break，退出码丢失、退回「断线」那条旧路径：
-                        // 降级而非出错，但别把这个顺序当成保证。
-                        shell_exited = true;
                         sink.send(WorkerEvent::ShellExited(exit_status as i32));
+                        if shell_close.on_exit_status() {
+                            sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
+                                true,
+                                tmux_name.is_some(),
+                            )));
+                            break;
+                        }
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        // tmux 客户端带退出码结束：脱离了会话（Ctrl-b d）或会话本身结束了——tmux
-                        // 没有为这两种情况规定不同的退出码，这里不猜是哪一种，重连时 has-session 会查清楚。
-                        let reason = if shell_exited && tmux_name.is_some() {
-                            crate::i18n::tr(
-                                "tmux 客户端已退出（脱离了会话，或会话已结束）。点「重连」接回——会话不在了会明确告诉你",
-                                "tmux client exited (detached, or the session ended). Click Reconnect to reattach — you will be told if the session is gone",
-                            )
-                        } else {
-                            crate::i18n::tr("远程关闭了会话", "Remote closed the session")
-                        };
-                        sink.send(WorkerEvent::Disconnected(reason.into()));
+                    Some(ChannelMsg::Eof) => {
+                        // ExitStatus 已先到达则立刻结束；否则留短窗口等迟到的 ExitStatus / Close。
+                        if shell_close.on_eof() {
+                            sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
+                                true,
+                                tmux_name.is_some(),
+                            )));
+                            break;
+                        }
+                        eof_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_secs(1)
+                        });
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        sink.send(WorkerEvent::Disconnected(shell_disconnect_reason(
+                            shell_close.exited,
+                            tmux_name.is_some(),
+                        )));
                         break;
                     }
                     _ => {}
@@ -1596,6 +1618,64 @@ Encrypted: no
         drop(tx0);
         waiter.await.expect("waiter");
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// **门禁：`Eof` 先于 `ExitStatus` 到达时不能提前退出，否则漏掉退出码，tmux 脱离或被强制接入
+    /// 踢下线后会被误判成断网并自动重连。**
+    #[test]
+    fn eof_before_exit_status_waits_for_exit_code() {
+        // 正常顺序：ExitStatus → Eof（Eof 立刻收尾）
+        let mut s = super::ShellCloseState::default();
+        assert!(!s.on_exit_status(), "只收到 ExitStatus 时等通道结束，不提前断");
+        assert!(s.on_eof(), "ExitStatus 已到，Eof 即可立刻收尾");
+        assert!(s.exited);
+
+        // 逆序：Eof → ExitStatus（Eof 必须先等，ExitStatus 一到立刻收尾）
+        let mut r = super::ShellCloseState::default();
+        assert!(!r.on_eof(), "还没拿到 ExitStatus，不能在 Eof 处直接 break");
+        assert!(r.on_exit_status(), "Eof 已到，补齐 ExitStatus 后立刻收尾");
+        assert!(r.exited);
+
+        // 文案随 exited + in_tmux 切换
+        let tmux_msg = super::shell_disconnect_reason(true, true);
+        assert!(tmux_msg.contains("tmux"), "{tmux_msg}");
+        let drop_msg = super::shell_disconnect_reason(false, true);
+        assert!(!drop_msg.contains("tmux"), "{drop_msg}");
+    }
+}
+
+/// 跟踪交互通道的 `ExitStatus` / `Eof` 到达顺序（见主循环 `shell.wait()`）。
+#[derive(Default)]
+struct ShellCloseState {
+    exited: bool,
+    eof_seen: bool,
+}
+
+impl ShellCloseState {
+    /// 收到 `ExitStatus`：若此前已收到 `Eof`，退出码已补齐，返回 `true` 立刻收尾。
+    fn on_exit_status(&mut self) -> bool {
+        self.exited = true;
+        self.eof_seen
+    }
+
+    /// 收到 `Eof`：若此前已收到 `ExitStatus`，返回 `true` 立刻收尾；否则等 `ExitStatus` / `Close`。
+    fn on_eof(&mut self) -> bool {
+        self.eof_seen = true;
+        self.exited
+    }
+}
+
+/// 交互通道结束时的断开原因。tmux 客户端带退出码结束：脱离了会话（Ctrl-b d）或会话本身结束了——
+/// tmux 没有为这两种情况规定不同的退出码，这里不猜是哪一种，重连时 has-session 会查清楚。
+fn shell_disconnect_reason(shell_exited: bool, in_tmux: bool) -> String {
+    if shell_exited && in_tmux {
+        crate::i18n::tr(
+            "tmux 客户端已退出（脱离了会话，或会话已结束）。点「重连」接回——会话不在了会明确告诉你",
+            "tmux client exited (detached, or the session ended). Click Reconnect to reattach — you will be told if the session is gone",
+        )
+        .into()
+    } else {
+        crate::i18n::tr("远程关闭了会话", "Remote closed the session").into()
     }
 }
 

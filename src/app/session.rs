@@ -117,6 +117,9 @@ pub(super) struct Session {
     pub(super) tmux_gone: Option<String>,
     /// worker 正等着用户挑：服务器上可以接回的 iShell tmux 会话。
     pub(super) tmux_choice: Option<Vec<crate::proto::TmuxSessionInfo>>,
+    /// 选择框刚发给 worker、尚未收到 `TmuxAttached` / 下一轮 `TmuxChoose` 的会话名（接入 / 强制接入 /
+    /// 结束）。在往返完成前也算被本标签占着，避免同时打开的第二个标签在下一帧把它当成空闲会话重复接入或误杀。
+    pub(super) tmux_pending_pick: Option<String>,
     /// 选择框里点了「结束」、等第二下确认的会话名（结束会杀掉里面正在跑的程序，不能一点就杀）。
     pub(super) tmux_kill_confirm: Option<String>,
     /// 「关闭并结束 tmux 会话」已发出，等 worker 回报。
@@ -274,10 +277,22 @@ fn terminal_idle(t: &Terminal, quiet: std::time::Duration) -> bool {
         && t.injection_idle_for(quiet)
 }
 
-/// tmux 选择框要列的会话：去掉本 iShell 其它标签正占着的（它们的 `cfg.tmux` 记着 `Attach(名字)`）。
+/// 这个标签此刻正占着（或正在接入/结束）哪个 tmux 会话：供其它标签的选择框过滤掉。
+pub(super) fn held_tmux_name<'a>(
+    mode: &'a crate::proto::TmuxMode,
+    pending_pick: Option<&'a str>,
+) -> Option<&'a str> {
+    match mode {
+        crate::proto::TmuxMode::Attach(name) => Some(name.as_str()),
+        _ => pending_pick,
+    }
+}
+
+/// tmux 选择框要列的会话：去掉本 iShell 其它标签正占着的（已接上的 `Attach(名字)` 或刚发给 worker
+/// 正在接入/结束的 `tmux_pending_pick`）。
 /// 那些标签断线了会自己接回；在新标签里再列出来，只会引人点进去——要么两个标签互为镜像，要么把
-/// 自己另一个标签当成「断网残留」踢下线。去掉之后一个不剩，就和服务器上没有会话一样直接新建：
-/// 对同一台服务器开第二个标签，不该每次都弹框。
+/// 自己另一个标签当成「断网残留」踢下线，或把刚点接入的会话删掉。去掉之后一个不剩，就和服务器上没有
+/// 会话一样直接新建：对同一台服务器开第二个标签，不该每次都弹框。
 ///
 /// 只按名字比、不比主机：名字是 32 位随机数，同一台服务器也可能用不同的主机名/IP 连上来；
 /// 万一跨服务器撞了名，代价也只是少列一行。
@@ -644,6 +659,7 @@ impl App {
             tmux_halt: false,
             tmux_gone: None,
             tmux_choice: None,
+            tmux_pending_pick: None,
             tmux_kill_confirm: None,
             tmux_kill_pending: false,
             tmux_killed: false,
@@ -689,6 +705,7 @@ impl App {
         s.tmux_halt = false;
         s.tmux_gone = None;
         s.tmux_choice = None;
+        s.tmux_pending_pick = None;
         s.tmux_kill_confirm = None;
         s.tmux_kill_pending = false;
         // 重连成功后尝试 cd 回 last_cwd（保留不清空）。tmux 标签接回的是原来那个会话，目录本来
@@ -1133,6 +1150,23 @@ mod tmux_picker_tests {
             tmux_picker_rows(&list[..1], &["ishell-00000001"]).is_empty(),
             "只剩自己标签占着的 → 空，调用方据此直接新建、不弹框"
         );
+    }
+
+    /// **门禁：另一个标签刚在选择框点了接入/强制接入/结束、尚未收到 `TmuxAttached` 之前，
+    /// 同样算被它占着**——否则同时打开的第二个标签在下一帧仍能对同一个会话点接入或结束。
+    #[test]
+    fn pending_pick_in_another_tab_also_holds_the_session() {
+        use super::held_tmux_name;
+        use crate::proto::TmuxMode;
+        assert_eq!(
+            held_tmux_name(&TmuxMode::Choose, Some("ishell-00000002")),
+            Some("ishell-00000002")
+        );
+        assert_eq!(
+            held_tmux_name(&TmuxMode::Attach("ishell-00000001".into()), None),
+            Some("ishell-00000001")
+        );
+        assert_eq!(held_tmux_name(&TmuxMode::Choose, None), None);
     }
 }
 

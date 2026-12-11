@@ -151,8 +151,31 @@ pub fn check_version(stdout: &str) -> VersionCheck {
 }
 
 /// 版本探测的结论：能用就 `Ok`，否则是给用户看的原因（连接随即断开、不自动重连）。
+///
+/// 必须先看退出码再信 stdout：远端没装 tmux（127）或运行失败（非 0）时，`.bashrc` 往 stdout
+/// 打的字如果碰巧以 `tmux ` 开头，不能把失败误判成「版本认不出」甚至「可用」。
 pub fn probe_verdict(code: i32, stdout: &str, stderr: &str) -> Result<(), String> {
     let zh = matches!(crate::i18n::current(), crate::i18n::Lang::Zh);
+    if code == 127 {
+        return Err(if zh {
+            "远端找不到 tmux。请先在服务器上安装 tmux，或在连接设置里取消「tmux 会话保持」。\
+             如果 tmux 装在家目录（如 ~/.local/bin），注意：SSH 执行命令时用的是非登录 shell 的 PATH"
+                .to_string()
+        } else {
+            "tmux was not found on the remote. Install it, or turn off \"tmux session keep-alive\" \
+             for this connection. If tmux lives in your home directory (e.g. ~/.local/bin), note that \
+             SSH runs commands with a non-login shell's PATH"
+                .to_string()
+        });
+    }
+    if code != 0 {
+        let detail = first_line(stderr);
+        return Err(if zh {
+            format!("远端无法运行 tmux（退出码 {code}）：{detail}")
+        } else {
+            format!("Could not run tmux on the remote (exit {code}): {detail}")
+        });
+    }
     match check_version(stdout) {
         VersionCheck::Ok => Ok(()),
         VersionCheck::TooOld(v) => Err(if zh {
@@ -164,16 +187,6 @@ pub fn probe_verdict(code: i32, stdout: &str, stderr: &str) -> Result<(), String
             format!("认不出远端 tmux 的版本「{v}」，为避免接错会话已拒绝连接。请在连接设置里取消「tmux 会话保持」")
         } else {
             format!("Unrecognized remote tmux version \"{v}\"; refusing so as not to attach the wrong session. Turn off \"tmux session keep-alive\" for this connection")
-        }),
-        VersionCheck::Missing if code == 127 => Err(if zh {
-            "远端找不到 tmux。请先在服务器上安装 tmux，或在连接设置里取消「tmux 会话保持」。\
-             如果 tmux 装在家目录（如 ~/.local/bin），注意：SSH 执行命令时用的是非登录 shell 的 PATH"
-                .to_string()
-        } else {
-            "tmux was not found on the remote. Install it, or turn off \"tmux session keep-alive\" \
-             for this connection. If tmux lives in your home directory (e.g. ~/.local/bin), note that \
-             SSH runs commands with a non-login shell's PATH"
-                .to_string()
         }),
         VersionCheck::Missing => {
             let detail = first_line(stderr);
@@ -249,6 +262,8 @@ pub fn reattach_decision(code: i32, stderr: &str) -> Reattach {
 /// - `error connecting to <socket> (No such file or directory)`：socket 不存在——从没起过 server，
 ///   或服务器重启过（/tmp 清空）。**已知局限**：server 活着、只是 socket 文件被删了（例如 /tmp 被定期
 ///   清理）时，tmux 报的是同一句话，客户端这边分不出来（实测 3.2a；给 server 发 SIGUSR1 会重建 socket）。
+/// - `failed to connect to server: No such file or directory` / `Connection refused`：tmux 2.1 在没有
+///   server 或残留死 socket 时的写法（2.2 起才改用 `no server running on` / `error connecting to`）。
 ///
 /// 其它一律不算，例如实测的 `directory … has unsafe permissions`（会话照样活着）。认不出的原话只会让
 /// 调用方报「检查失败」并原样显示 tmux 的报错，不会把活着的会话说成不在了。
@@ -259,6 +274,8 @@ pub fn says_no_such_session(stderr: &str) -> bool {
             || l == "no current session"
             || l.starts_with("no server running on ")
             || (l.starts_with("error connecting to ") && l.ends_with("(No such file or directory)"))
+            || (l.starts_with("failed to connect to server: ")
+                && (l.ends_with("No such file or directory") || l.ends_with("Connection refused")))
     })
 }
 
@@ -666,9 +683,21 @@ mod tests {
         for err in GONE_3_2A {
             assert_eq!(reattach_decision(1, err), Reattach::Gone, "{err}");
         }
-        // 只有源码依据、没有实测的两种旧写法（tmux 2.1）
+        // 只有源码依据、没有实测的旧写法（tmux 2.1）
         assert_eq!(reattach_decision(1, "can't find session ishell-0123abcd"), Reattach::Gone);
         assert_eq!(reattach_decision(1, "no current session"), Reattach::Gone);
+        assert_eq!(
+            reattach_decision(1, "failed to connect to server: No such file or directory"),
+            Reattach::Gone
+        );
+        assert_eq!(
+            reattach_decision(1, "failed to connect to server: Connection refused"),
+            Reattach::Gone
+        );
+        assert!(matches!(
+            reattach_decision(1, "failed to connect to server: Permission denied"),
+            Reattach::Failed(_)
+        ));
         // .bashrc 往 stderr 打了别的字也不影响
         assert_eq!(
             reattach_decision(1, "bashrc: warning\ncan't find session: ishell-0123abcd\n"),
@@ -730,6 +759,15 @@ mod tests {
         for err in GONE_3_2A {
             assert_eq!(list_verdict(1, "", err).unwrap(), Vec::new(), "{err}");
         }
+        assert_eq!(
+            list_verdict(1, "", "failed to connect to server: No such file or directory").unwrap(),
+            Vec::new(),
+            "tmux 2.1 没起 server 时应视为没有可接回会话（随后新建），不能报错停住"
+        );
+        assert!(
+            list_verdict(1, "", "failed to connect to server: Permission denied").is_err(),
+            "权限被拒不是没有 server"
+        );
         let e = list_verdict(1, "", ALIVE_BUT_EXIT_1_3_2A).unwrap_err();
         assert!(e.contains("unsafe permissions"), "{e}");
         assert!(list_verdict(127, "", "sh: tmux: not found").is_err());
@@ -794,6 +832,14 @@ mod tests {
         assert!(odd.contains("weird"), "原始版本串要原样给用户看：{odd}");
         let broken = probe_verdict(1, "", "error while loading shared libraries\n").unwrap_err();
         assert!(broken.contains("shared libraries"), "{broken}");
+        // 退出码非 0 时，.bashrc 往 stdout 打出的「tmux …」绝不能盖过未安装/运行失败
+        let missing_noisy = probe_verdict(127, "tmux 3.4\n", "bash: tmux: command not found").unwrap_err();
+        assert!(
+            missing_noisy.contains("找不到") || missing_noisy.contains("not found"),
+            "127 即使 stdout 有 tmux 字样也必须是找不到：{missing_noisy}"
+        );
+        let broken_noisy = probe_verdict(1, "tmux 3.4\n", "libevent missing\n").unwrap_err();
+        assert!(broken_noisy.contains("libevent"), "非 0 退出不能放行：{broken_noisy}");
     }
 
     #[test]

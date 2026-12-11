@@ -378,12 +378,12 @@ impl App {
                     if let Some(offer) = self.restore.offer.take() {
                         offer.discard();
                     }
+                    if self.sessions.is_empty() {
+                        self.connect_form.open = true;
+                    }
                 } else if let Some(offer) = self.restore.offer.as_mut() {
-                    // 弹框留着显示哪几个没恢复、为什么；点「知道了」才删记录。
+                    // 弹框留着显示哪几个没恢复、为什么；点「知道了」才删记录并视情况弹连接框。
                     offer.failures = failures;
-                }
-                if self.sessions.is_empty() {
-                    self.connect_form.open = true;
                 }
             }
         }

@@ -170,9 +170,9 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != idx)
-            .filter_map(|(_, o)| match &o.cfg.tmux {
-                crate::proto::TmuxMode::Attach(name) => Some(name.clone()),
-                _ => None,
+            .filter_map(|(_, o)| {
+                super::session::held_tmux_name(&o.cfg.tmux, o.tmux_pending_pick.as_deref())
+                    .map(str::to_string)
             })
             .collect();
         let held: Vec<&str> = held.iter().map(String::as_str).collect();
@@ -248,15 +248,24 @@ impl App {
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
+                        // 先排右侧按钮、再把会话名与长路径放进剩余宽度里换行：横向布局里先画长标签
+                        // 会把按钮挤出 520px 弹窗边界。
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&info.name).monospace().size(14.0).color(Palette::TEXT));
-                                let d = detail(info);
-                                if !d.is_empty() {
-                                    ui.label(RichText::new(d).color(Palette::TEXT_DIM).size(11.0));
-                                }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                buttons(ui);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                    ui.label(RichText::new(&info.name).monospace().size(14.0).color(Palette::TEXT));
+                                    let d = detail(info);
+                                    if !d.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(d).color(Palette::TEXT_DIM).size(11.0),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
                             });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
                         });
                     });
                 ui.add_space(4.0);
@@ -358,14 +367,28 @@ impl App {
             }
             Act::Disconnect => {
                 s.tmux_choice = None;
+                s.tmux_pending_pick = None;
+                s.tmux_kill_confirm = None;
                 let _ = s.cmd_tx.send(UiCommand::Disconnect);
                 return;
             }
-            Act::Attach(name) => crate::proto::TmuxPick::Attach(name),
-            Act::ForceAttach(name) => crate::proto::TmuxPick::ForceAttach(name),
+            Act::Attach(name) => {
+                s.tmux_pending_pick = Some(name.clone());
+                crate::proto::TmuxPick::Attach(name)
+            }
+            Act::ForceAttach(name) => {
+                s.tmux_pending_pick = Some(name.clone());
+                crate::proto::TmuxPick::ForceAttach(name)
+            }
             // worker 结束它之后会重新列一遍：还有就再弹，没有就直接新建。
-            Act::Kill(name) => crate::proto::TmuxPick::Kill(name),
-            Act::New => crate::proto::TmuxPick::New,
+            Act::Kill(name) => {
+                s.tmux_pending_pick = Some(name.clone());
+                crate::proto::TmuxPick::Kill(name)
+            }
+            Act::New => {
+                s.tmux_pending_pick = None;
+                crate::proto::TmuxPick::New
+            }
         };
         s.tmux_choice = None;
         s.tmux_kill_confirm = None;

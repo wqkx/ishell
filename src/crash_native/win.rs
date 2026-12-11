@@ -99,13 +99,16 @@ fn exe_file_name(base: usize) -> Option<String> {
 /// 首次异常：只记录发生在 exe 自己代码里的致命硬件异常（见 `first_chance_is_fatal`）。
 unsafe extern "system" fn vectored(ep: *mut EXCEPTION_POINTERS) -> i32 {
     if let (Some(exe), false) = (EXE.get(), ep.is_null()) {
-        let rec = &*(*ep).ExceptionRecord;
-        if super::first_chance_is_fatal(
-            rec.ExceptionCode as u32,
-            rec.ExceptionAddress as usize,
-            (exe.base, exe.size),
-        ) {
-            record(ep, "vectored handler (first chance, in iShell code)");
+        let rec_ptr = (*ep).ExceptionRecord;
+        if !rec_ptr.is_null() {
+            let rec = &*rec_ptr;
+            if super::first_chance_is_fatal(
+                rec.ExceptionCode as u32,
+                rec.ExceptionAddress as usize,
+                (exe.base, exe.size),
+            ) {
+                record(ep, "vectored handler (first chance, in iShell code)");
+            }
         }
     }
     EXCEPTION_CONTINUE_SEARCH
@@ -134,8 +137,8 @@ unsafe fn locate(pc: u64) -> Loc<'static> {
     }
     let mut base = 0u64;
     RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
-    if base != 0 {
-        Loc::Base(base, pc - base)
+    if let Some(off) = (base != 0).then(|| pc.checked_sub(base)).flatten() {
+        Loc::Base(base, off)
     } else {
         Loc::Raw(pc)
     }
@@ -148,8 +151,12 @@ unsafe fn record(ep: *const EXCEPTION_POINTERS, via: &str) {
     let Some(path) = LOG_PATH.get() else {
         return;
     };
-    let rec = &*(*ep).ExceptionRecord;
-    let ctx = &*(*ep).ContextRecord;
+    let (rec_ptr, ctx_ptr) = ((*ep).ExceptionRecord, (*ep).ContextRecord);
+    if rec_ptr.is_null() || ctx_ptr.is_null() {
+        return;
+    }
+    let rec = &*rec_ptr;
+    let ctx = &*ctx_ptr;
     let code = rec.ExceptionCode as u32;
     let mut st: SYSTEMTIME = core::mem::zeroed();
     GetSystemTime(&mut st);
@@ -221,8 +228,8 @@ unsafe fn walk_stack(start: &CONTEXT, mut emit: impl FnMut(usize, u64)) {
         let mut image_base = 0u64;
         let entry = RtlLookupFunctionEntry(pc, &mut image_base, std::ptr::null_mut());
         if entry.is_null() {
-            // 叶子函数（没有展开信息）：返回地址就在栈顶。
-            c.Rip = core::ptr::read(c.Rsp as *const u64);
+            // 叶子函数（没有展开信息）：返回地址就在栈顶。崩溃现场 Rsp 未必 8 字节对齐，用 unaligned 读。
+            c.Rip = core::ptr::read_unaligned(c.Rsp as *const u64);
             c.Rsp += 8;
         } else {
             let mut handler_data = std::ptr::null_mut();
