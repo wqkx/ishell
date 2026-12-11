@@ -283,6 +283,7 @@ mod live_deploy_tests {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::default(),
+            tmux: crate::proto::TmuxMode::Off,
         })
     }
 

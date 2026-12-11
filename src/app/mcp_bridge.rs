@@ -465,6 +465,10 @@ fn connect_config_from_saved(c: &SavedConnection) -> Result<ConnectConfig, Strin
         forward_agent: c.forward_agent,
         forward_x11: c.forward_x11,
         transport: crate::proto::Transport::Ssh,
+        // **AI 开的会话一律不走 tmux**，哪怕这条连接勾了「tmux 会话保持」：run_command 的完成
+        // 检测靠 OSC 133 / 哨兵字节，经过 tmux 很可能收不到；AI 的会话也不需要断网保活。
+        // 门禁：`ai_sessions_never_use_tmux`。
+        tmux: crate::proto::TmuxMode::Off,
     })
 }
 
@@ -4269,8 +4273,8 @@ mod session_ownership_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        direct_connect_refusal, remote_basename, remote_parent, trim_leading_echo,
-        validate_local_path, validate_remote_path, wrap_session_ender,
+        connect_config_from_saved, direct_connect_refusal, remote_basename, remote_parent,
+        trim_leading_echo, validate_local_path, validate_remote_path, wrap_session_ender,
     };
     use crate::store::SavedConnection;
 
@@ -4291,6 +4295,21 @@ mod tests {
             ..SavedConnection::default()
         };
         assert!(direct_connect_refusal(&empty).is_none());
+    }
+
+    /// **门禁：AI 用 `open_session` 开的会话一律不走 tmux**，哪怕所用连接勾了 tmux。
+    /// 反向对照：把 `connect_config_from_saved` 里的 `tmux` 改成跟随 `c.tmux`，这条当场挂。
+    #[test]
+    fn ai_sessions_never_use_tmux() {
+        let c = SavedConnection {
+            name: "web".into(),
+            host: "10.0.0.5".into(),
+            auth_kind: "agent".into(),
+            tmux: true,
+            ..SavedConnection::default()
+        };
+        let cfg = connect_config_from_saved(&c).expect("agent 认证、无缺失字段，应能构造");
+        assert_eq!(cfg.tmux, crate::proto::TmuxMode::Off);
     }
 
     #[test]

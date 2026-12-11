@@ -53,6 +53,7 @@ Everything you need for daily SSH work in **one window** — and it stays out of
 - **Groups / tags / search** for saved connections
 - Saved-password key stored in the **OS keychain** (Secret Service / Keychain / Credential Manager), with an encrypted-file fallback
 - **Auto-reconnect** on drop (exponential backoff) + manual reconnect; **restores working dir** (OSC 7) on reconnect
+- **tmux session keep-alive** (per connection): the terminal runs inside a tmux session on the remote, so programs keep running when the network drops and the tab reattaches on reconnect; closing a tab only detaches, and next time you open the connection you can reattach or end old sessions from a list; sessions still held by a connection that died in a network drop are listed too and can be force-attached (kicking the old client). Needs tmux ≥ 2.1 on the remote; an AI started inside tmux cannot use iShell's MCP; history inside tmux lives in tmux's own scrollback (`Ctrl-b [`), not iShell's scrollback or search, and the mouse wheel acts as the arrow keys in a tmux tab; tmux does not pass OSC 7 on, so “Show current dir in files” is unavailable in tmux tabs; after reattaching, shells already open in the session keep the old connection's `SSH_AUTH_SOCK` / `DISPLAY` (stale when agent or X11 forwarding is on)
 - **Host-key verification** (known_hosts + trust-on-first-use, anti-MITM)
 
 **Terminal**

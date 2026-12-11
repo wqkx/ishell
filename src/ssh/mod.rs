@@ -8,6 +8,7 @@ mod mcp_deploy;
 mod mcp_session;
 mod sftp;
 pub mod sysinfo;
+mod tmux;
 mod xfer;
 
 /// 「找一个本地不冲突的新名字」：下载的 Rename 冲突策略要用，本机会话的粘贴/拖拽
@@ -159,7 +160,7 @@ pub async fn run(
 
     // 等 UI 上报真实窗口尺寸再开 PTY，避免 80×24 → 真尺寸的闪一下。
     // 鉴权期间 layout 通常已把 Resize 打进通道；prelude 里其它命令主循环优先消化。
-    let (pty_cols, pty_rows, mut cmd_prelude) =
+    let (mut pty_cols, mut pty_rows, mut cmd_prelude) =
         crate::pty_size::resolve_initial_pty_size(&mut cmd_rx, kbd_prelude).await;
     // 启动期用户已主动断开：检查整个 prelude（非仅 front），不浪费远端通道、不发虚假 Connected。
     if cmd_prelude
@@ -177,7 +178,45 @@ pub async fn run(
         return;
     }
 
-    // 1) 交互式 shell 通道
+    // 0.5) tmux 会话保持：先决定这个标签接回哪个会话 / 新建 / 让用户挑（见 `ssh::tmux`）。
+    // 放在 MCP 登记、系统监控、SFTP 等后台任务启动之前：tmux 这一步不通过，连接直接结束。
+    let tmux_session: Option<(String, String)> = if cfg.tmux.is_on() {
+        let mut size = (pty_cols, pty_rows);
+        let resolved = tmux::resolve(
+            &handle,
+            &cfg.tmux,
+            &sink,
+            &mut cmd_rx,
+            &mut cmd_prelude,
+            &mut size,
+        )
+        .await;
+        (pty_cols, pty_rows) = size;
+        match resolved {
+            Ok(r) => Some(r),
+            Err(stop) => {
+                let reason = match stop {
+                    tmux::Stop::Halt(why) => why,
+                    tmux::Stop::Transient(why) => match crate::i18n::current() {
+                        crate::i18n::Lang::Zh => format!("检查远端 tmux 失败：{why}"),
+                        crate::i18n::Lang::En => format!("Checking remote tmux failed: {why}"),
+                    },
+                    tmux::Stop::Cancelled => crate::i18n::tr("已断开", "Disconnected").into(),
+                };
+                sink.send(WorkerEvent::Disconnected(reason));
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // 1) 交互式 shell 通道（tmux 会话保持时，同一个 PTY 里执行的是 tmux 客户端）
     let mut shell = match open_shell(
         &handle,
         cfg.forward_agent,
@@ -186,6 +225,7 @@ pub async fn run(
         pty_rows,
         &x11,
         &sink,
+        tmux_session.as_ref().map(|(_, cmd)| cmd.as_str()),
     )
     .await
     {
@@ -198,6 +238,10 @@ pub async fn run(
             return;
         }
     };
+    let tmux_name: Option<String> = tmux_session.map(|(name, _)| name);
+    if let Some(name) = &tmux_name {
+        sink.send(WorkerEvent::TmuxAttached(name.clone()));
+    }
 
     // 2) SFTP 通道（Arc 共享，供并发任务使用，避免阻塞主循环）
     let mut sftp = match open_sftp(&handle).await {
@@ -264,7 +308,12 @@ pub async fn run(
     let mcp_session_key: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
     let (reg_done_tx, reg_done_rx) = tokio::sync::oneshot::channel::<()>();
-    let mcp_forward_task: Option<tokio::task::JoinHandle<()>> = if crate::app::mcp_remote_enabled() {
+    // tmux 标签不登记：tmux 里的进程挂在 tmux server 下、不在这个 PTY 的进程树里，v8 的身份规则
+    // （沿进程祖先找登记过的登录 shell）照旧拒绝它们；登记了也只会让一个永远匹配不上的会话文件
+    // 占着位置，失败时还会冒出误导人的「MCP 登记失败」。
+    let mcp_forward_task: Option<tokio::task::JoinHandle<()>> = if crate::app::mcp_remote_enabled()
+        && tmux_name.is_none()
+    {
         let fwd_handle = handle.clone();
         let path_slot = mcp_forward_path.clone();
         let key_slot = mcp_session_key.clone();
@@ -535,6 +584,17 @@ pub async fn run(
     // 保证同一路径连续保存 v1→v2 既互斥又严格按到达顺序执行，v1 绝不会反超覆写 v2。
     let mut write_tails: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
 
+    // tmux：开通道期间又排进来的键盘输入同样不能回放进接回的会话（见 `tmux::drop_typeahead`）。
+    if tmux_name.is_some() {
+        while let Ok(c) = cmd_rx.try_recv() {
+            cmd_prelude.push_back(c);
+        }
+        cmd_prelude = tmux::drop_typeahead(cmd_prelude);
+    }
+
+    // 收到过退出码：之后的 Eof/Close 是远端进程正常结束，不是断网。
+    let mut shell_exited = false;
+
     // 4) 主循环：转发终端数据、处理 UI 指令
     loop {
         tokio::select! {
@@ -584,10 +644,21 @@ pub async fn run(
                         // 前发的，实测也如此。万一顺序反了（或对端根本不发 exit-status），
                         // 下面的 Eof 分支会 break，退出码丢失、退回「断线」那条旧路径：
                         // 降级而非出错，但别把这个顺序当成保证。
+                        shell_exited = true;
                         sink.send(WorkerEvent::ShellExited(exit_status as i32));
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        sink.send(WorkerEvent::Disconnected(crate::i18n::tr("远程关闭了会话", "Remote closed the session").into()));
+                        // tmux 客户端带退出码结束：脱离了会话（Ctrl-b d）或会话本身结束了——tmux
+                        // 没有为这两种情况规定不同的退出码，这里不猜是哪一种，重连时 has-session 会查清楚。
+                        let reason = if shell_exited && tmux_name.is_some() {
+                            crate::i18n::tr(
+                                "tmux 客户端已退出（脱离了会话，或会话已结束）。点「重连」接回——会话不在了会明确告诉你",
+                                "tmux client exited (detached, or the session ended). Click Reconnect to reattach — you will be told if the session is gone",
+                            )
+                        } else {
+                            crate::i18n::tr("远程关闭了会话", "Remote closed the session")
+                        };
+                        sink.send(WorkerEvent::Disconnected(reason.into()));
                         break;
                     }
                     _ => {}
@@ -1195,6 +1266,21 @@ pub async fn run(
                     }
                     // 键盘交互回答仅在认证阶段由 connect() 消费；正常运行期收到则忽略
                     Some(UiCommand::KbdResponse(_)) => {}
+                    // 选择框的回答只在 `tmux::resolve` 等待时有意义；迟到的忽略
+                    Some(UiCommand::TmuxPick(_)) => {}
+                    // 就地等结果再回报：随后 tmux 客户端会因会话被结束而退出、通道关闭，
+                    // 先把结果发出去，UI 才能据此关标签或报错。
+                    Some(UiCommand::TmuxKill) => {
+                        let result = match &tmux_name {
+                            Some(name) => tmux::kill(&handle, name).await,
+                            None => Err(crate::i18n::tr(
+                                "这个标签不在 tmux 会话里",
+                                "This tab is not in a tmux session",
+                            )
+                            .into()),
+                        };
+                        sink.send(WorkerEvent::TmuxKilled(result));
+                    }
                     Some(UiCommand::Disconnect) | None => {
                         let _ = shell.eof().await;
                         sink.send(WorkerEvent::Disconnected(crate::i18n::tr("已断开", "Disconnected").into()));

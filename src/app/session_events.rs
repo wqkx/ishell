@@ -68,7 +68,15 @@ impl Session {
                     self.reconnect_tries = 0;
                     self.reconnect_at = None;
                     self.shell_exited = false;
-                    self.status = crate::i18n::tr("已连接", "Connected").into();
+                    self.status = match (&self.cfg.tmux, crate::i18n::current()) {
+                        (crate::proto::TmuxMode::Attach(name), crate::i18n::Lang::Zh) => {
+                            format!("已连接 · tmux 会话 {name}")
+                        }
+                        (crate::proto::TmuxMode::Attach(name), crate::i18n::Lang::En) => {
+                            format!("Connected · tmux session {name}")
+                        }
+                        _ => crate::i18n::tr("已连接", "Connected").into(),
+                    };
                     // 同时复位输入时钟：注入的前提之一是「本次连接以来没敲过键」
                     // （见 Terminal::never_typed），重连后要重新开始计。
                     self.terminal.reset_input_clock();
@@ -126,6 +134,54 @@ impl Session {
                 }
                 WorkerEvent::Disconnected(reason) => {
                     self.apply_disconnected(reason);
+                }
+                WorkerEvent::TmuxChoose(list) => {
+                    self.tmux_kill_confirm = None;
+                    self.tmux_choice = Some(list);
+                    self.status = crate::i18n::tr(
+                        "选择要接回的 tmux 会话",
+                        "Choose a tmux session to reattach",
+                    )
+                    .into();
+                }
+                WorkerEvent::TmuxAttached(name) => {
+                    // 记进连接配置：断线重连（`reconnect_session` 用 `cfg` 重启 worker）接回的就是它。
+                    self.cfg.tmux = crate::proto::TmuxMode::Attach(name);
+                    self.tmux_choice = None;
+                    self.tmux_kill_confirm = None;
+                    self.tmux_gone = None;
+                }
+                WorkerEvent::TmuxGone(name) => {
+                    // 随后的 Disconnected 不自动重连：会话已不在，重连只会一次次得到同一个结论。
+                    // 是否新建由用户在断线提示条上决定。
+                    self.tmux_halt = true;
+                    self.tmux_choice = None;
+                    self.tmux_gone = Some(name);
+                }
+                WorkerEvent::TmuxUnavailable(reason) => {
+                    // 不自动重连；原因随后由 Disconnected 写进状态与断线提示条。另弹一条顶部提示：
+                    // 这往往发生在后台标签的自动重连里，只写在那个标签的提示条上用户看不见。
+                    self.tmux_halt = true;
+                    self.tmux_choice = None;
+                    self.pending.warn.push(format!("⚠ {reason}"));
+                }
+                WorkerEvent::TmuxKilled(result) => {
+                    self.tmux_kill_pending = false;
+                    match result {
+                        Ok(()) => self.tmux_killed = true,
+                        Err(e) => {
+                            let msg = match crate::i18n::current() {
+                                crate::i18n::Lang::Zh => {
+                                    format!("⚠ 结束 tmux 会话失败，标签没有关闭：{e}")
+                                }
+                                crate::i18n::Lang::En => {
+                                    format!("⚠ Ending the tmux session failed; the tab stays open: {e}")
+                                }
+                            };
+                            self.pending.warn.push(msg.clone());
+                            self.status = msg;
+                        }
+                    }
                 }
                 WorkerEvent::McpBound(ok) => {
                     // 新 worker 会重新登记；`reconnect_session` 换 worker 时已把它复位成 false。
@@ -543,6 +599,10 @@ impl Session {
     fn apply_disconnected(&mut self, reason: String) {
         self.connected = false;
         self.pending_hostkey = None;
+        // worker 已经结束：它不会再等选择框的回答。
+        self.tmux_choice = None;
+        self.tmux_kill_confirm = None;
+        self.tmux_kill_pending = false;
         self.status = reason;
         // 断线时丢弃未完成的同步帧：半帧属于已死的会话，留着会被重连后
         // 的看门狗刷进新会话屏幕。
@@ -577,7 +637,8 @@ impl Session {
         if super::session::should_auto_reconnect(
             self.was_connected,
             self.cfg.is_local(),
-            self.shell_exited,
+            // tmux 会话不在了 / 远端用不了 tmux：与远端敲了 exit 一样，是「重连也没用」的明确结论。
+            self.shell_exited || self.tmux_halt,
             self.reconnect_tries,
         ) {
             let secs = (2u64 << self.reconnect_tries.min(4)).min(30); // 2,4,8,16,30

@@ -110,6 +110,19 @@ pub(super) struct Session {
     /// None 就被误当成"普通编辑器操作"路由过去（可能凭空建一个用户没开过的编辑器标签，
     /// 或者把无关标签的保存状态搅乱）。有界环形缓冲，避免无限增长。
     pub(super) file_op_tombstones: std::collections::VecDeque<u64>,
+    /// 本次连接的 tmux 结论是「重连也没用」（会话已不在 / 远端用不了 tmux）：不自动重连。
+    /// 手动重连时复位。
+    pub(super) tmux_halt: bool,
+    /// 要接回的 tmux 会话已经不在了（会话名）。断线提示条据此给出「新建 tmux 会话」。
+    pub(super) tmux_gone: Option<String>,
+    /// worker 正等着用户挑：服务器上可以接回的 iShell tmux 会话。
+    pub(super) tmux_choice: Option<Vec<crate::proto::TmuxSessionInfo>>,
+    /// 选择框里点了「结束」、等第二下确认的会话名（结束会杀掉里面正在跑的程序，不能一点就杀）。
+    pub(super) tmux_kill_confirm: Option<String>,
+    /// 「关闭并结束 tmux 会话」已发出，等 worker 回报。
+    pub(super) tmux_kill_pending: bool,
+    /// worker 报告结束成功：`pump_background` 据此关掉这个标签。
+    pub(super) tmux_killed: bool,
 }
 
 /// 传输的重发规格（断线重连/手动重试时据此重新发起，底层自动续传）。
@@ -246,16 +259,68 @@ fn terminal_idle(t: &Terminal, quiet: std::time::Duration) -> bool {
         && t.injection_idle_for(quiet)
 }
 
+/// tmux 选择框要列的会话：去掉本 iShell 其它标签正占着的（它们的 `cfg.tmux` 记着 `Attach(名字)`）。
+/// 那些标签断线了会自己接回；在新标签里再列出来，只会引人点进去——要么两个标签互为镜像，要么把
+/// 自己另一个标签当成「断网残留」踢下线。去掉之后一个不剩，就和服务器上没有会话一样直接新建：
+/// 对同一台服务器开第二个标签，不该每次都弹框。
+///
+/// 只按名字比、不比主机：名字是 32 位随机数，同一台服务器也可能用不同的主机名/IP 连上来；
+/// 万一跨服务器撞了名，代价也只是少列一行。
+pub(super) fn tmux_picker_rows(
+    list: &[crate::proto::TmuxSessionInfo],
+    held: &[&str],
+) -> Vec<crate::proto::TmuxSessionInfo> {
+    list.iter()
+        .filter(|s| !held.contains(&s.name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// 「在文件列表中显示当前目录」而终端还不知道 cwd（没收到过 OSC 7）时怎么办。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RevealCwdFallback {
+    /// AI 会话：只读，不替它敲键盘（也避免和 MCP 的哨兵回显吞除互相覆盖）。
+    Ignore,
+    /// tmux 标签：不注入，告诉用户为什么拿不到。
+    ExplainTmux,
+    /// 用户同意过：静默注入上报命令。
+    Inject,
+    /// 没表过态：弹确认框。
+    AskConsent,
+}
+
+/// tmux 标签一律不注入，哪怕用户以前同意过：tmux 自己收下 OSC 7（记成 `pane_path`）、
+/// 不转给外层终端（2026-12-11 端到端实测 tmux 3.2a），注入了也拿不到目录，反倒把一行命令
+/// 打进 tmux 前台的程序里（vim、REPL、密码提示符……）。
+pub(super) fn reveal_cwd_fallback(ai_owned: bool, in_tmux: bool, consented: bool) -> RevealCwdFallback {
+    if ai_owned {
+        RevealCwdFallback::Ignore
+    } else if in_tmux {
+        RevealCwdFallback::ExplainTmux
+    } else if consented {
+        RevealCwdFallback::Inject
+    } else {
+        RevealCwdFallback::AskConsent
+    }
+}
+
+/// 用户 shell 的注入闸门（判据见上方 `injection_allowed` 的说明）。
+///
+/// `in_tmux`：这个标签跑在 tmux 会话里（`ConnectConfig::tmux` 开着）。**此时没有任何一刻能安全地
+/// 替用户敲键盘**：重连接回的是一个一直在运行的会话，前台可能是 vim、REPL 或某个密码提示符，
+/// 而上面这些静止判据只看得到 tmux 画出来的屏幕，看不到它里面是什么。
 fn injection_allowed(
     connected: bool,
     ai_owned: bool,
     ai_busy: bool,
+    in_tmux: bool,
     t: &Terminal,
     quiet: std::time::Duration,
 ) -> bool {
     connected
         && !ai_owned
         && !ai_busy
+        && !in_tmux
         && terminal_idle(t, quiet)
         // **本次连接以来用户一个键都没敲过。** 这是安全边界而非优化：其余信号分不清
         // 「shell 闲在提示符上」和「某个程序正阻塞在 stdin」，而 sudo/ssh 的密码提示符
@@ -304,6 +369,7 @@ impl Session {
             self.connected,
             self.ai_owned,
             self.pending_ai_run.is_some() || self.terminal.ai_capture_pending(),
+            self.cfg.tmux.is_on(),
             &self.terminal,
             QUIET,
         )
@@ -560,6 +626,12 @@ impl App {
             osc7_injected: false,
             pending_file_ops: Vec::new(),
             file_op_tombstones: std::collections::VecDeque::new(),
+            tmux_halt: false,
+            tmux_gone: None,
+            tmux_choice: None,
+            tmux_kill_confirm: None,
+            tmux_kill_pending: false,
+            tmux_killed: false,
         });
         self.active = Some(self.sessions.len() - 1);
         self.tabbar.scroll_to_active = true; // 新建标签后滚动到可视区
@@ -599,7 +671,14 @@ impl App {
         s.kbd_prompt = None;
         s.reconnect_at = None;
         s.shell_exited = false;
-        s.restore_cwd = true; // 重连成功后尝试 cd 回 last_cwd（保留不清空）
+        s.tmux_halt = false;
+        s.tmux_gone = None;
+        s.tmux_choice = None;
+        s.tmux_kill_confirm = None;
+        s.tmux_kill_pending = false;
+        // 重连成功后尝试 cd 回 last_cwd（保留不清空）。tmux 标签接回的是原来那个会话，目录本来
+        // 就在，更不能往里敲字（注入闸门对 tmux 标签也恒关，这里是不去武装这个意图）。
+        s.restore_cwd = !s.cfg.tmux.is_on();
                               // 截止时刻属于**上一轮**连接，必须一并清掉：连接抖动（刚连上又断）时它可能已经
                               // 过期，留着会让这一轮新置下的意图被 `expire_cwd_restore_intents` 当场清掉。
                               // 新的 15s 由下一次 `WorkerEvent::Connected` 武装。
@@ -1006,11 +1085,48 @@ mod cwd_restore_tests {
 }
 
 #[cfg(test)]
+mod tmux_picker_tests {
+    use super::tmux_picker_rows;
+    use crate::proto::TmuxSessionInfo;
+
+    fn row(name: &str, clients: u32) -> TmuxSessionInfo {
+        TmuxSessionInfo { name: name.into(), clients, created: 0, command: String::new(), path: String::new() }
+    }
+
+    /// **门禁：本 iShell 别的标签正占着的会话，不在新标签的选择框里出现。** 否则对同一台服务器开第二个
+    /// 标签时，第一个标签的会话会出现在「已被接入」组里，一点「强制接入」就把自己另一个标签踢下线。
+    /// 反向对照：让 `tmux_picker_rows` 原样返回列表，这条当场挂。
+    #[test]
+    fn sessions_held_by_other_tabs_are_not_offered() {
+        let list = [row("ishell-00000001", 1), row("ishell-00000002", 0), row("ishell-00000003", 1)];
+        let got = tmux_picker_rows(&list, &["ishell-00000001", "ishell-0000ffff"]);
+        let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["ishell-00000002", "ishell-00000003"], "别人（或断网残留）占着的照列");
+        assert!(
+            tmux_picker_rows(&list[..1], &["ishell-00000001"]).is_empty(),
+            "只剩自己标签占着的 → 空，调用方据此直接新建、不弹框"
+        );
+    }
+}
+
+#[cfg(test)]
 mod injection_gate_tests {
-    use super::{ai_injection_allowed, injection_allowed};
+    use super::{ai_injection_allowed, injection_allowed, reveal_cwd_fallback, RevealCwdFallback};
     use crate::terminal::Terminal;
 
     const QUIET: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// **门禁：tmux 标签不注入 OSC 7 上报命令，哪怕用户以前同意过。**
+    /// 反向对照：去掉 `reveal_cwd_fallback` 的 `in_tmux` 分支，这条当场挂。
+    #[test]
+    fn a_tmux_tab_never_gets_the_osc7_snippet() {
+        use RevealCwdFallback::*;
+        assert_eq!(reveal_cwd_fallback(false, true, true), ExplainTmux, "同意过也不注入");
+        assert_eq!(reveal_cwd_fallback(false, true, false), ExplainTmux, "也不弹确认框");
+        assert_eq!(reveal_cwd_fallback(false, false, true), Inject);
+        assert_eq!(reveal_cwd_fallback(false, false, false), AskConsent);
+        assert_eq!(reveal_cwd_fallback(true, false, true), Ignore, "AI 会话照旧不注入");
+    }
 
     /// **刚 Connected 的那一帧，闸门必须是关的。**
     ///
@@ -1025,7 +1141,7 @@ mod injection_gate_tests {
     fn a_just_connected_session_is_never_safe_to_inject_into() {
         let t = Terminal::new();
         assert!(
-            !injection_allowed(true, false, false, &t, QUIET),
+            !injection_allowed(true, false, false, false, &t, QUIET),
             "一个字节都没收到过——我们还没见过这个 shell 的提示符，不能替用户敲键盘"
         );
     }
@@ -1041,27 +1157,45 @@ mod injection_gate_tests {
         // 门禁宁可少断言一次，也不能偶发挂。
         if fed.elapsed() < QUIET / 4 {
             assert!(
-                !injection_allowed(true, false, false, &t, QUIET),
+                !injection_allowed(true, false, false, false, &t, QUIET),
                 "banner 刚到，还没静止"
             );
         }
         // `Terminal::appears_busy` 的窗口是硬编码的 1s，这里必须真等过去
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(
-            injection_allowed(true, false, false, &t, QUIET),
+            injection_allowed(true, false, false, false, &t, QUIET),
             "收到输出、又静止够久了：这才是可以注入的那一帧"
         );
         assert!(
-            !injection_allowed(false, false, false, &t, QUIET),
+            !injection_allowed(false, false, false, false, &t, QUIET),
             "断线期间永远不注入"
         );
         assert!(
-            !injection_allowed(true, true, false, &t, QUIET),
+            !injection_allowed(true, true, false, false, &t, QUIET),
             "ai_owned 是 AI 专用的只读会话，不注入"
         );
         assert!(
-            !injection_allowed(true, false, true, &t, QUIET),
+            !injection_allowed(true, false, true, false, &t, QUIET),
             "有挂起的 AI 命令/哨兵捕获时不注入——expect_echo 会覆盖它的吞除状态"
+        );
+    }
+
+    /// **门禁：tmux 标签的闸门恒关。** 重连接回的是一个一直在运行的 tmux 会话，此刻的前台
+    /// 可能是 vim 或密码提示符；终端侧的静止判据只看得见 tmux 画出来的屏幕，分不清。
+    /// 反向对照：把闸门里的 `&& !in_tmux` 去掉，这条当场挂。
+    #[test]
+    fn a_tmux_tab_is_never_safe_to_inject_into() {
+        let mut t = Terminal::new();
+        t.feed(b"user@host:~$ ");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert!(
+            injection_allowed(true, false, false, false, &t, QUIET),
+            "正向对照：同一个终端状态，不在 tmux 里时闸门是开的"
+        );
+        assert!(
+            !injection_allowed(true, false, false, true, &t, QUIET),
+            "tmux 标签：屏幕再安静也不替用户敲键盘"
         );
     }
 
@@ -1076,16 +1210,16 @@ mod injection_gate_tests {
         let mut t = Terminal::new();
         t.feed(b"user@host:~$ ");
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(injection_allowed(true, false, false, &t, QUIET));
+        assert!(injection_allowed(true, false, false, false, &t, QUIET));
         t.note_user_input_for_test();
         assert!(
-            !injection_allowed(true, false, false, &t, QUIET),
+            !injection_allowed(true, false, false, false, &t, QUIET),
             "用户已经在用这个 shell 了——他可能正对着某个提示符输密码"
         );
         // 停笔再久也不放行：这道边界按「本次连接以来敲过没有」算，不是按「最近敲过没有」
         std::thread::sleep(std::time::Duration::from_millis(1100));
         assert!(
-            !injection_allowed(true, false, false, &t, QUIET),
+            !injection_allowed(true, false, false, false, &t, QUIET),
             "停笔久了也不行——never_typed 是整段连接的性质，不是一个静止窗口"
         );
     }
@@ -1097,12 +1231,12 @@ mod injection_gate_tests {
         let mut t = Terminal::new();
         t.feed(b"user@host:~$ ");
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(injection_allowed(true, false, false, &t, QUIET));
+        assert!(injection_allowed(true, false, false, false, &t, QUIET));
         let armed = std::time::Instant::now();
         t.expect_echo("cd '/tmp'");
         if armed.elapsed() < QUIET / 4 {
             assert!(
-                !injection_allowed(true, false, false, &t, QUIET),
+                !injection_allowed(true, false, false, false, &t, QUIET),
                 "刚替用户敲过一行，下一条注入必须等"
             );
         }
@@ -1146,7 +1280,7 @@ mod injection_gate_tests {
             "按键不送达远端、停笔也够久了：对 AI 会话不构成「有人正对着提示符打字」"
         );
         assert!(
-            !injection_allowed(true, false, false, &t, QUIET),
+            !injection_allowed(true, false, false, false, &t, QUIET),
             "同一帧上用户闸门依旧关死——never_typed 是整段连接的性质，两道闸门必须不同"
         );
     }

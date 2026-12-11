@@ -78,6 +78,7 @@ impl ConnectForm {
 
                 self.forward_agent_section(ui);
                 self.forward_x11_section(ui);
+                self.tmux_section(ui);
                 self.jump_host_section(ui, w);
                 if let Some(msg) = &self.notice {
                     ui.add_space(6.0);
@@ -170,6 +171,28 @@ impl ConnectForm {
                     "⚠ Risk: the remote host can connect to your local X server (keystrokes/screenshots); enable only on trusted hosts.",
                 ))
                 .color(Palette::DANGER)
+                .size(11.0),
+            );
+        }
+    }
+
+    fn tmux_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.tmux,
+            crate::i18n::tr("tmux 会话保持", "tmux session keep-alive"),
+        )
+        .on_hover_text(crate::i18n::tr(
+            "终端跑在远端的 tmux 会话里：断网后程序继续运行，重连自动接回；关闭标签只是脱离，会话留在服务器上，下次打开这个连接可以接回。需要远端装有 tmux 2.1 或更新版本。",
+            "The terminal runs inside a tmux session on the remote: programs keep running when the network drops and the tab reattaches on reconnect. Closing the tab only detaches; the session stays on the server and can be reattached next time. Requires tmux 2.1 or newer on the remote.",
+        ));
+        if self.tmux {
+            ui.label(
+                RichText::new(crate::i18n::tr(
+                    "在 tmux 里启动的 AI 无法使用 iShell 的 MCP（tmux 里的进程不在这个终端的进程树里）。",
+                    "An AI started inside tmux cannot use iShell's MCP (processes in tmux are not in this terminal's process tree).",
+                ))
+                .color(Palette::TEXT_DIM)
                 .size(11.0),
             );
         }

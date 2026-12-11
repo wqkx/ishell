@@ -33,6 +33,57 @@ pub struct ConnectConfig {
     pub forward_x11: bool,
     /// 传输类型（默认 SSH）。为 `Local` 时忽略上面所有 SSH 专有字段，改由本机 PTY worker 处理。
     pub transport: Transport,
+    /// tmux 会话保持。只对远端 SSH 会话有意义；本机会话与 AI 开的会话恒为 `Off`。
+    /// 标签进入 tmux 后 UI 会把它改写成 `Attach(名字)`，断线重连据此接回同一个会话。
+    pub tmux: TmuxMode,
+}
+
+/// 标签的 tmux 会话保持方式（见 `ssh::tmux`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TmuxMode {
+    /// 不用 tmux：照常开登录 shell。
+    #[default]
+    Off,
+    /// 刚打开：服务器上有 iShell 建的会话（本 iShell 其它标签正占着的除外）就让用户挑，没有就新建。
+    Choose,
+    /// 新建一个会话（「会话已不存在 → 新建」时用，不再弹选择框）。
+    New,
+    /// 接回这个会话。它已经不在了就停下来告诉用户，**绝不**悄悄新建一个同名空会话。
+    Attach(String),
+}
+
+impl TmuxMode {
+    pub fn is_on(&self) -> bool {
+        !matches!(self, TmuxMode::Off)
+    }
+}
+
+/// 服务器上一个 iShell 建的 tmux 会话（选择框里的一行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmuxSessionInfo {
+    pub name: String,
+    /// 此刻接着它的客户端数（tmux 的 `session_attached`）。大于 0 的只能「强制接入」：多半是断网后
+    /// 服务器还没发现死掉的旧连接，也可能是别的终端正开着。
+    pub clients: u32,
+    /// 创建时刻（Unix 秒）；tmux 没给或解析不了时为 0。
+    pub created: u64,
+    /// 当前窗口活动窗格的前台程序名（可能为空）。
+    pub command: String,
+    /// 当前窗口活动窗格的工作目录（可能为空）。
+    pub path: String,
+}
+
+/// 用户在 tmux 选择框里的决定。取消走 `UiCommand::Disconnect`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TmuxPick {
+    /// 接入一个没人接着的会话。
+    Attach(String),
+    /// 接入一个有客户端接着的会话，并把那些客户端踢下线（`attach -d`）。只给选择框「已被接入」
+    /// 那一组的按钮用；断线重连从不用它（重连踢掉的可能是用户在别处正开着的终端）。
+    ForceAttach(String),
+    New,
+    /// 结束列表里的这个会话，然后重新列一遍。
+    Kill(String),
 }
 
 impl ConnectConfig {
@@ -52,6 +103,7 @@ impl ConnectConfig {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::Local,
+            tmux: TmuxMode::Off,
         }
     }
 
@@ -303,6 +355,10 @@ pub enum UiCommand {
     RemoveForward(u64),
     /// 主动断开
     Disconnect,
+    /// tmux 选择框的回答（只在 worker 等待它的那段时间里有意义，其它时候忽略）。
+    TmuxPick(TmuxPick),
+    /// 结束这个标签所在的 tmux 会话（「关闭并结束 tmux 会话」）。结果经 `WorkerEvent::TmuxKilled` 回报。
+    TmuxKill,
     /// 占用分析：只统计一层、按名称搜索，或列出磁盘。`cancel` 置位后结果作废，本地遍历会停。
     UsageQuery {
         id: u64,
@@ -423,6 +479,19 @@ pub enum WorkerEvent {
         fingerprint: String,
         changed: bool,
     },
+    /// 服务器上有 iShell 建的 tmux 会话：请用户挑一个接入（有客户端接着的要强制接入）、新建或结束，
+    /// 回 `UiCommand::TmuxPick`。
+    TmuxChoose(Vec<TmuxSessionInfo>),
+    /// 这个标签的终端已经接上这个 tmux 会话。UI 记下名字，断线重连时接回它。
+    TmuxAttached(String),
+    /// 要接回的 tmux 会话已经不在了（服务器重启、被结束）。随后还有一条 `Disconnected`；
+    /// UI 不自动重连，等用户决定是否新建。
+    TmuxGone(String),
+    /// 远端用不了 tmux（没装、版本过低、版本串认不出、执行失败）。随后还有一条 `Disconnected`；
+    /// 重连也没用，UI 不自动重连。
+    TmuxUnavailable(String),
+    /// `UiCommand::TmuxKill` 的结果。`Ok` 也包括「会话本来就不在了」。
+    TmuxKilled(Result<(), String>),
     /// 键盘交互认证：服务器下发一组提示，请 UI 收集回答后回 `KbdResponse`
     /// prompts 每项为 (提示文本, 是否回显)；echo=false 的项应做密码遮蔽
     KbdPrompt {

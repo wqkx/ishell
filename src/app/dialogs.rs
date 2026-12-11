@@ -148,6 +148,230 @@ impl App {
         }
     }
 
+    /// tmux 选择框：服务器上有 iShell 建的 tmux 会话时，问用户接回哪一个、新建、还是结束掉某个。
+    /// 没人接着的一组可以「接入」「结束」（结束要点两下：会杀掉会话里正在跑的程序）；有客户端接着的
+    /// 另列一组，只能「强制接入」（`attach -d`，把那些客户端踢下线）。本 iShell 其它标签正占着的
+    /// 不列（见 `tmux_picker_rows`），去掉后一个不剩就直接新建。取消 = 断开这次连接。
+    pub(super) fn tmux_choice_dialog(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.sessions.iter().position(|s| s.tmux_choice.is_some()) else {
+            return;
+        };
+        enum Act {
+            Attach(String),
+            ForceAttach(String),
+            AskKill(String),
+            Kill(String),
+            CancelKill,
+            New,
+            Disconnect,
+        }
+        let held: Vec<String> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != idx)
+            .filter_map(|(_, o)| match &o.cfg.tmux {
+                crate::proto::TmuxMode::Attach(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let held: Vec<&str> = held.iter().map(String::as_str).collect();
+        let s = &self.sessions[idx];
+        let rows = super::session::tmux_picker_rows(s.tmux_choice.as_deref().unwrap_or_default(), &held);
+        let confirm = s.tmux_kill_confirm.clone();
+        let title = s.title.clone();
+        if rows.is_empty() {
+            // 剩下的全是本 iShell 别的标签正接着的：和服务器上没有会话一样，直接新建，不弹框。
+            let s = &mut self.sessions[idx];
+            s.tmux_choice = None;
+            let _ = s.cmd_tx.send(UiCommand::TmuxPick(crate::proto::TmuxPick::New));
+            return;
+        }
+        let (free, busy): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.clients == 0);
+        let mut act: Option<Act> = None;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let zh = matches!(crate::i18n::current(), crate::i18n::Lang::Zh);
+        // 一行的说明：客户端数（只有已被接入的才有）· 多久以前建的 · 前台程序 · 路径
+        let detail = |info: &crate::proto::TmuxSessionInfo| -> String {
+            let mut bits: Vec<String> = Vec::new();
+            if info.clients > 0 {
+                bits.push(if zh {
+                    format!("{} 个客户端接着", info.clients)
+                } else {
+                    format!("{} client(s) attached", info.clients)
+                });
+            }
+            if info.created > 0 {
+                bits.push(tmux_age(now.saturating_sub(info.created)));
+            }
+            if !info.command.is_empty() {
+                bits.push(info.command.clone());
+            }
+            if !info.path.is_empty() {
+                bits.push(info.path.clone());
+            }
+            bits.join(" · ")
+        };
+        egui::Modal::new(egui::Id::new("tmux_choice_modal")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                // 不用 `.strong()`：主题里它取 `widgets.active` 的前景色（白，给强调色按钮用），
+                // 在浅色对话框上看不见。
+                RichText::new(crate::i18n::tr("接回 tmux 会话", "Reattach a tmux session"))
+                    .size(16.0)
+                    .color(Palette::TEXT),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(match (zh, free.is_empty()) {
+                    (true, false) => format!(
+                        "「{title}」的服务器上有 {} 个没被接入的 iShell tmux 会话。接回其中一个，或者新建。",
+                        free.len()
+                    ),
+                    (false, false) => format!(
+                        "The server for \"{title}\" has {} iShell tmux session(s) nobody is attached to. Reattach one, or start a new one.",
+                        free.len()
+                    ),
+                    (true, true) => format!("「{title}」的服务器上没有空闲的 iShell tmux 会话。新建一个，或者强制接入下面已被接入的会话。"),
+                    (false, true) => format!("The server for \"{title}\" has no free iShell tmux session. Start a new one, or force-attach one of the sessions below."),
+                })
+                .color(Palette::TEXT_DIM)
+                .size(12.0),
+            );
+            ui.add_space(8.0);
+            let row_frame = |ui: &mut egui::Ui, info: &crate::proto::TmuxSessionInfo, buttons: &mut dyn FnMut(&mut egui::Ui)| {
+                egui::Frame::new()
+                    .fill(Palette::ACCENT_SOFT)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&info.name).monospace().size(14.0).color(Palette::TEXT));
+                                let d = detail(info);
+                                if !d.is_empty() {
+                                    ui.label(RichText::new(d).color(Palette::TEXT_DIM).size(11.0));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
+                        });
+                    });
+                ui.add_space(4.0);
+            };
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for info in &free {
+                        row_frame(ui, info, &mut |ui| {
+                            if confirm.as_deref() == Some(info.name.as_str()) {
+                                if dialog_button(ui, crate::i18n::tr("取消", "Cancel"), None, 56.0) {
+                                    act = Some(Act::CancelKill);
+                                }
+                                if dialog_button(ui, crate::i18n::tr("确认结束", "Confirm end"), Some(Palette::DANGER), 80.0) {
+                                    act = Some(Act::Kill(info.name.clone()));
+                                }
+                            } else {
+                                if dialog_button(ui, crate::i18n::tr("结束", "End"), None, 56.0) {
+                                    act = Some(Act::AskKill(info.name.clone()));
+                                }
+                                if dialog_button(ui, crate::i18n::tr("接入", "Attach"), Some(Palette::ACCENT), 64.0) {
+                                    act = Some(Act::Attach(info.name.clone()));
+                                }
+                            }
+                        });
+                    }
+                    if !busy.is_empty() {
+                        if !free.is_empty() {
+                            ui.add_space(6.0);
+                        }
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "已被接入（可能是断网残留的旧连接）",
+                                "Already attached (possibly a stale connection left by a network drop)",
+                            ))
+                            .color(Palette::WARN)
+                            .size(13.0),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(crate::i18n::tr(
+                                    "网络断开后，服务器可能很久都发现不了旧连接已经死了，会话就一直显示为「已接入」。强制接入会把接着它的客户端踢下线——如果是你在别的终端里正开着它，那边会被断开。",
+                                    "After a network drop the server can take a long time to notice the old connection is dead, so the session keeps showing as attached. Force-attaching kicks its clients off — if you have it open in another terminal, that one gets disconnected.",
+                                ))
+                                .color(Palette::TEXT_DIM)
+                                .size(11.0),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        for info in &busy {
+                            row_frame(ui, info, &mut |ui| {
+                                if dialog_button(
+                                    ui,
+                                    crate::i18n::tr("强制接入（踢掉旧连接）", "Force attach (kick old clients)"),
+                                    Some(Palette::WARN),
+                                    150.0,
+                                ) {
+                                    act = Some(Act::ForceAttach(info.name.clone()));
+                                }
+                            });
+                        }
+                    }
+                });
+            if confirm.is_some() {
+                ui.label(
+                    RichText::new(crate::i18n::tr(
+                        "结束会话会终止其中正在运行的所有程序，无法撤销。",
+                        "Ending a session kills every program running in it. This cannot be undone.",
+                    ))
+                    .color(Palette::DANGER)
+                    .size(11.0),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let bw = 110.0;
+                let total = bw * 2.0 + ui.spacing().item_spacing.x;
+                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+                if dialog_button(ui, crate::i18n::tr("新建会话", "New session"), Some(Palette::ACCENT), bw) {
+                    act = Some(Act::New);
+                }
+                if dialog_button(ui, crate::i18n::tr("断开", "Disconnect"), None, bw) {
+                    act = Some(Act::Disconnect);
+                }
+            });
+        });
+        let Some(act) = act else { return };
+        let s = &mut self.sessions[idx];
+        let pick = match act {
+            Act::AskKill(name) => {
+                s.tmux_kill_confirm = Some(name);
+                return;
+            }
+            Act::CancelKill => {
+                s.tmux_kill_confirm = None;
+                return;
+            }
+            Act::Disconnect => {
+                s.tmux_choice = None;
+                let _ = s.cmd_tx.send(UiCommand::Disconnect);
+                return;
+            }
+            Act::Attach(name) => crate::proto::TmuxPick::Attach(name),
+            Act::ForceAttach(name) => crate::proto::TmuxPick::ForceAttach(name),
+            // worker 结束它之后会重新列一遍：还有就再弹，没有就直接新建。
+            Act::Kill(name) => crate::proto::TmuxPick::Kill(name),
+            Act::New => crate::proto::TmuxPick::New,
+        };
+        s.tmux_choice = None;
+        s.tmux_kill_confirm = None;
+        let _ = s.cmd_tx.send(UiCommand::TmuxPick(pick));
+    }
+
     /// 粘贴二次确认：剪切（移动/删源）或跨服务器（重操作）执行前弹窗确认。
     pub(super) fn paste_confirm_dialog(&mut self, ctx: &egui::Context) {
         let Some(plan) = self.xfer.pending_paste.as_ref() else {
@@ -613,3 +837,17 @@ impl App {
 }
 
 impl App {}
+
+/// tmux 会话的「多久以前创建的」。
+fn tmux_age(secs: u64) -> String {
+    let zh = matches!(crate::i18n::current(), crate::i18n::Lang::Zh);
+    match secs {
+        0..=59 => crate::i18n::tr("刚刚", "just now").into(),
+        60..=3599 if zh => format!("{} 分钟前", secs / 60),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86399 if zh => format!("{} 小时前", secs / 3600),
+        3600..=86399 => format!("{} h ago", secs / 3600),
+        _ if zh => format!("{} 天前", secs / 86400),
+        _ => format!("{} d ago", secs / 86400),
+    }
+}

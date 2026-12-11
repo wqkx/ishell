@@ -278,6 +278,16 @@ impl App {
                                             tip.push_str(" · ");
                                             tip.push_str(crate::i18n::tr(zh, en));
                                         }
+                                        if let crate::proto::TmuxMode::Attach(name) = &s.cfg.tmux {
+                                            tip.push_str(&match crate::i18n::current() {
+                                                crate::i18n::Lang::Zh => format!(
+                                                    " · tmux 会话 {name}（在里面启动的 AI 无法使用 iShell 的 MCP）"
+                                                ),
+                                                crate::i18n::Lang::En => format!(
+                                                    " · tmux session {name} (an AI started inside it cannot use iShell's MCP)"
+                                                ),
+                                            });
+                                        }
                                         if has_kids {
                                             tip.push_str(" · ");
                                             tip.push_str(&crate::i18n::tr(

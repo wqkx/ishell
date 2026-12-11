@@ -44,6 +44,7 @@ impl App {
                         || !self.xfer.pending_direct_fallback.is_empty()
                         || self.sessions[idx].pending_hostkey.is_some()
                         || self.sessions[idx].kbd_prompt.is_some()
+                        || self.sessions[idx].tmux_choice.is_some()
                         || self.sessions[idx].osc7_confirm;
                     let files = &mut self.sessions[idx].files;
                     files.conflict_policy = policy;
@@ -59,6 +60,7 @@ impl App {
         // 6px 内边距（边框）用「窗口暖米」与「当前终端主题底色」的中间色（固定色，非渐变），
         // 让窗口与 shell 之间过渡柔和、不再是生硬的一圈暖米。
         let mut reconnect_click = false;
+        let mut new_tmux_click = false;
         let tbg = crate::terminal::current_bg();
         // 浅色终端（经典浅/近白/暖米）边框直接用终端底色，与 shell 一致、无缝；
         // 深色终端用偏向终端的混合色，略留层次。
@@ -89,11 +91,30 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, s.status)).color(Palette::DANGER).size(12.0));
+                                // 先排右侧按钮、再把原因放进剩下的宽度里换行：横向布局里的标签默认不换行，
+                                // 先画标签的话长原因（如带 tmux 报错原文的「会话已不存在」）会钻到按钮底下。
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.add(egui::Button::new(RichText::new(format!("{}  {}", egui_phosphor::regular::ARROW_CLOCKWISE, crate::i18n::tr("重连", "Reconnect"))).color(egui::Color32::WHITE)).fill(Palette::ACCENT)).clicked() {
                                         reconnect_click = true;
                                     }
+                                    // 要接回的 tmux 会话已经不在了：新建与否由用户决定，不替他悄悄新建。
+                                    if s.tmux_gone.is_some()
+                                        && ui
+                                            .button(crate::i18n::tr("新建 tmux 会话", "New tmux session"))
+                                            .on_hover_text(crate::i18n::tr(
+                                                "原来的会话（连同其中的程序）已经没了；新建一个空会话接着用",
+                                                "The old session (and its programs) is gone; start a fresh one",
+                                            ))
+                                            .clicked()
+                                    {
+                                        new_tmux_click = true;
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(format!("{}  {}", egui_phosphor::regular::WARNING, s.status)).color(Palette::DANGER).size(12.0))
+                                                .wrap(),
+                                        );
+                                    });
                                 });
                             });
                         });
@@ -143,16 +164,25 @@ impl App {
                     s.files.cwd = norm;
                     s.files.selected.clear();
                 }
-                // 无 cwd 时点该菜单：已同意过则静默注入（吞掉命令回显）；否则弹确认框（同意后记住）
-                // ai_owned 会话是只读的（AI 专用），不接受这类注入——也避免和 MCP 自己的
-                // expect_echo（哨兵回显吞除）互相覆盖，打断正在进行的 run_command。
-                if s.terminal.take_inject_request() && !s.ai_owned {
-                    if osc7_consent() {
-                        let _ = s.cmd_tx.send(UiCommand::TerminalInput(format!("{OSC7_SNIPPET}\r").into_bytes()));
-                        s.terminal.expect_auto_inject_echo(OSC7_SNIPPET);
-                        s.osc7_pending_reveal = true;
-                    } else {
-                        s.osc7_confirm = true;
+                // 无 cwd 时点该菜单：已同意过则静默注入（吞掉命令回显）；否则弹确认框（同意后记住）。
+                // ai_owned 会话和 tmux 标签不注入，判据见 `reveal_cwd_fallback`。
+                if s.terminal.take_inject_request() {
+                    use super::session::RevealCwdFallback as Fallback;
+                    match super::session::reveal_cwd_fallback(s.ai_owned, s.cfg.tmux.is_on(), osc7_consent()) {
+                        Fallback::Ignore => {}
+                        Fallback::ExplainTmux => s.pending.warn.push(
+                            crate::i18n::tr(
+                                "tmux 会话里拿不到终端的当前目录：tmux 不把 OSC 7 转给 iShell。没有往终端里注入任何命令。",
+                                "Can't get the terminal's directory inside tmux: tmux doesn't pass OSC 7 on to iShell. Nothing was typed into the terminal.",
+                            )
+                            .into(),
+                        ),
+                        Fallback::Inject => {
+                            let _ = s.cmd_tx.send(UiCommand::TerminalInput(format!("{OSC7_SNIPPET}\r").into_bytes()));
+                            s.terminal.expect_auto_inject_echo(OSC7_SNIPPET);
+                            s.osc7_pending_reveal = true;
+                        }
+                        Fallback::AskConsent => s.osc7_confirm = true,
                     }
                 }
                 // 右键菜单「配置 AI 完成通知」：把安装命令打进终端（不自动执行）。
@@ -236,9 +266,12 @@ impl App {
                     let _ = s.cmd_tx.send(UiCommand::Resize { cols: size.0, rows: size.1 });
                 }
             });
-        if reconnect_click {
+        if reconnect_click || new_tmux_click {
             if let Some(s) = self.sessions.get_mut(idx) {
                 s.reconnect_tries = 0;
+                if new_tmux_click {
+                    s.cfg.tmux = crate::proto::TmuxMode::New;
+                }
             }
             self.reconnect_session(idx);
         }

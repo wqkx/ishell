@@ -113,6 +113,18 @@ impl App {
         self.process_relays();
         self.process_direct_jobs();
         self.process_local_xfers();
+        // 「关闭并结束 tmux 会话」：等 worker 报告结束成功才关标签——失败时标签留着、报出原因，
+        // 不能让用户以为会话已经结束、其实还在服务器上跑。
+        let killed: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter(|s| s.tmux_killed)
+            .map(|s| s.uid)
+            .collect();
+        for uid in killed {
+            let root = super::session::tab_root_uid(&self.sessions, uid);
+            self.close_session_group(root);
+        }
         // 事件没排空（每帧有预算，防止一次性把渲染拖垮）：马上再来一帧接着消化。
         // 这是**同线程**的 request_repaint，可靠（不可靠的是跨线程那条，见下面的说明）。
         if backlog {

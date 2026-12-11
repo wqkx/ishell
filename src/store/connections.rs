@@ -22,6 +22,10 @@ pub struct SavedConnection {
     /// 转发本机 X11（-Y 信任 cookie）
     #[serde(default)]
     pub forward_x11: bool,
+    /// tmux 会话保持：标签的终端跑在远端 tmux 会话里，断网后程序继续运行、重连接回。
+    /// 只影响用户自己打开的标签；AI 用 `open_session` 开的会话一律不走 tmux。
+    #[serde(default)]
+    pub tmux: bool,
     #[serde(default)]
     pub password: String,
     #[serde(default)]

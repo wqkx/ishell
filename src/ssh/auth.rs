@@ -1324,6 +1324,9 @@ pub(super) async fn connect(
 /// 打开带 PTY 的交互式 shell 通道。`forward_agent` 为真时请求 agent 转发；
 /// `forward_x11` 为真时请求 X11 转发（本机 DISPLAY + xauth cookie）。
 /// `cols`/`rows` 用 UI 上报的真实窗口尺寸，避免先以 80×24 起 shell 再 resize 闪屏。
+/// `command` 为 `Some` 时不开登录 shell，而是在这个 PTY 里执行这条命令（tmux 会话保持，
+/// 见 `ssh::tmux`）；环境变量、agent、X11 照常先申请好。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn open_shell(
     handle: &Handle<ClientHandler>,
     forward_agent: bool,
@@ -1332,6 +1335,7 @@ pub(super) async fn open_shell(
     rows: u16,
     x11: &X11Slot,
     sink: &UiSink,
+    command: Option<&str>,
 ) -> anyhow::Result<russh::Channel<client::Msg>> {
     // request_pty/request_shell 均为 &self；等 X11 的 CHANNEL_SUCCESS/FAILURE 需要 wait()
     let mut channel = handle.channel_open_session().await?;
@@ -1403,7 +1407,10 @@ pub(super) async fn open_shell(
             }
         }
     }
-    channel.request_shell(false).await?;
+    match command {
+        Some(cmd) => channel.exec(false, cmd).await?,
+        None => channel.request_shell(false).await?,
+    }
     Ok(channel)
 }
 
@@ -1905,6 +1912,7 @@ mod live_usage_tests {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::default(),
+            tmux: crate::proto::TmuxMode::Off,
         })
     }
 

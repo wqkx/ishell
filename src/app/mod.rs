@@ -672,6 +672,9 @@ impl App {
         // 键盘交互认证（OTP / 2FA）
         self.kbd_prompt_dialog(&ctx);
 
+        // tmux 会话保持：接回哪个会话
+        self.tmux_choice_dialog(&ctx);
+
         // 关闭活动标签二次确认
         self.close_tab_dialog(&ctx);
 

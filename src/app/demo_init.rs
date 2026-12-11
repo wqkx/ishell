@@ -42,6 +42,12 @@ impl App {
                         forward_agent: false,
                         forward_x11: false,
                         transport: crate::proto::Transport::Ssh,
+                        // 自检：ISHELL_TMUX=1 时这条自动连接走 tmux 会话保持（端到端验证用）
+                        tmux: if std::env::var("ISHELL_TMUX").is_ok() {
+                            crate::proto::TmuxMode::Choose
+                        } else {
+                            crate::proto::TmuxMode::Off
+                        },
                     });
                 }
             }
@@ -332,6 +338,7 @@ impl App {
                     forward_agent: false,
                     forward_x11: false,
                     transport: crate::proto::Transport::Ssh,
+                    tmux: crate::proto::TmuxMode::Off,
                 });
             }
         }
