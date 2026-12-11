@@ -28,6 +28,8 @@ pub(super) fn extract_tar_gz(
     std::fs::create_dir_all(dest)?;
     let dest = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
     let mut report = ExtractReport::default();
+    // 归档根条目 `./` 的 mode，全部条目解完后再补到 `dest` 上（见循环内与循环后的说明）。
+    let mut root_mode: Option<u32> = None;
     for entry in ar.entries()? {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             anyhow::bail!("{}", crate::i18n::tr("已取消", "Canceled"));
@@ -60,6 +62,19 @@ pub(super) fn extract_tar_gz(
                     ),
                 }
             );
+        }
+        // 归档根条目（`tar -C dir -- .` 打出的 `./`）：tar-rs 的 `unpack_in` 对只含 `.` 的路径
+        // 直接 `return Ok(true)`、什么都不写（tar 0.4.46 `entry.rs`："Skip cases where only
+        // slashes or '.' parts were seen"），远端目录自身的权限因此丢失，`dest` 停在
+        // `create_dir_all` 的 umask 默认值——0700 的私有目录下载下来成了 0755。
+        // 这里只记下 mode，等全部条目解完再补（`entry_path` 已由 `tar_entry_path_safe` 保证非空）。
+        if entry_type.is_dir()
+            && entry_path
+                .components()
+                .all(|c| matches!(c, std::path::Component::CurDir))
+        {
+            root_mode = entry.header().mode().ok();
+            continue;
         }
         // 符号链接：仅保留目标严格停留在归档根内的相对软链；指向外部/绝对路径的软链只跳过该条目
         // 并计入报告（不让单条外部软链拖垮整个压缩下载并退回到丢弃全部软链的逐文件下载）。
@@ -136,6 +151,15 @@ pub(super) fn extract_tar_gz(
             );
         }
     }
+    // 根目录权限必须最后补：只读根（如 0500）若在解包前设上，后续子项就写不进去了。
+    // 只取 rwx 位（`& 0o777`，不带 suid/sgid/sticky），取保守口径。
+    #[cfg(unix)]
+    if let Some(mode) = root_mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = root_mode;
     Ok(report)
 }
 
@@ -861,6 +885,53 @@ mod tests {
         assert!(std::fs::symlink_metadata(dest.join("in_link")).is_ok());
         assert!(std::fs::symlink_metadata(dest.join("out_link")).is_err());
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// 门禁：压缩下载改成 `tar -C dir -- .` 后，根条目 `./` 被 tar-rs `unpack_in` 整条跳过，
+    /// 远端目录自身的权限丢失（0700 的私有目录下载下来成了 umask 默认的 0755）。
+    ///
+    /// 用 0500 一条测两件事：① 根权限被还原（修复前 `dest` 是 `create_dir_all` 的默认值，
+    /// 断言失败）；② 根权限在全部条目解完**之后**才设（提前设上的话非 root 用户写不进 `a.txt`，
+    /// 解包直接报错）。② 在 root 下跑测不出来——root 无视权限位，① 照样有效。
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_restores_root_dir_mode_after_children() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ishell-test-tar-root-{}", rand_suffix()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tgz = tmp.join("a.tar.gz");
+        {
+            let f = std::fs::File::create(&tgz).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut ar = tar::Builder::new(gz);
+            // 根条目 `./`：直接写进 name 字段并用 `append` 原样落盘，与 GNU tar `-C dir .`
+            // 的第一条一致，也不依赖 tar-rs `set_path` 对 `.` 的规整规则。
+            let mut root = tar::Header::new_gnu();
+            root.as_old_mut().name[..2].copy_from_slice(b"./");
+            root.set_entry_type(tar::EntryType::Directory);
+            root.set_size(0);
+            root.set_mode(0o500);
+            root.set_cksum();
+            ar.append(&root, std::io::empty()).unwrap();
+            let data = b"inside";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            ar.append_data(&mut h, "a.txt", &data[..]).unwrap();
+            ar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = tmp.join("out");
+        let res = super::extract_tar_gz(&tgz, &dest, None);
+        let mode = std::fs::metadata(&dest).map(|m| m.permissions().mode() & 0o777);
+        let content = std::fs::read(dest.join("a.txt"));
+        // 先放开权限再断言，免得断言失败时留下删不掉的临时目录。
+        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        let cleanup = std::fs::remove_dir_all(&tmp);
+        res.unwrap();
+        assert_eq!(mode.unwrap(), 0o500, "根目录应还原为归档里 `./` 的权限");
+        assert_eq!(content.unwrap(), b"inside");
+        cleanup.unwrap();
     }
 
     fn rand_suffix() -> u64 {

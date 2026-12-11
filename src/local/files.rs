@@ -1202,6 +1202,7 @@ async fn copy_move(
         // 那条守卫防的是数据丢失（`fs::copy(src, src)` 会把源清成 0 字节），级别高于冲突策略，
         // 不该因为选了「重命名」就绕过去。用 symlink_metadata 而不是 exists()：断链也算占位，
         // 直接往上写会写穿到一个不存在的目标。
+        let mut merge_into_dir = false;
         let target = if tokio::fs::symlink_metadata(&target).await.is_ok() {
             match policy {
                 ConflictPolicy::Skip => {
@@ -1223,12 +1224,20 @@ async fn copy_move(
                     };
                     PathBuf::from(next)
                 }
-                ConflictPolicy::Overwrite => target,
+                ConflictPolicy::Overwrite => {
+                    // 「覆盖」移动目录到已有的同名真实目录：rename 做不到，改为显式合并（见
+                    // `merge_move_dir`）。符号链接两边都不算——与复制时的处理各走各的既有路径。
+                    merge_into_dir =
+                        do_move && is_real_dir(&src).await && is_real_dir(&target).await;
+                    target
+                }
             }
         } else {
             target
         };
-        let r = if do_move {
+        let r = if merge_into_dir {
+            merge_move_dir(&src, &target).await
+        } else if do_move {
             move_path(&src, &target).await
         } else {
             copy_recursive(&src, &target).await
@@ -1296,6 +1305,30 @@ async fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
         Err(e) if is_cross_device_err(&e) => {}
         Err(e) => return Err(e),
     }
+    copy_then_remove_source(src, dst).await
+}
+
+/// 「覆盖」移动、且源与目标都是真实目录（非符号链接）时的显式合并：递归复制进已有目标
+/// （同名项覆盖、目标独有的项保留），全部成功后再删源。与本机「覆盖」复制同一套语义，也是
+/// 0.30.4 本机移动的原有行为。（远端移动走 `mv -f`，非空同名目录会失败、不合并——两边在这一点上
+/// 本来就不一致，不是这里引入的。）
+///
+/// 不能交给 [`move_path`]：rename 遇到非空目标目录必然失败（Windows 上任何已存在的目录都失败），
+/// 而 `move_path` 只在跨文件系统时才退回复制——那条规则是有意的（其它 rename 失败都不该落进
+/// 「复制后删源」）。所以要不要合并由调用方在**动手之前**按目录结构决定，不事后猜错误码。
+/// 失败语义同跨盘移动：复制中途失败则源原封不动，目标可能已部分合并——数据只会多一份，不会丢。
+async fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if same_file_identity(src, dst).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source and destination refer to the same filesystem entry",
+        ));
+    }
+    copy_then_remove_source(src, dst).await
+}
+
+/// 递归复制到 `dst` 后删源；删源前再核一次两者不是同一底层项（bind mount 等别名）。
+async fn copy_then_remove_source(src: &Path, dst: &Path) -> std::io::Result<()> {
     copy_recursive(src, dst).await?;
     if same_file_identity(src, dst).await {
         return Err(std::io::Error::new(
@@ -1313,6 +1346,13 @@ async fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     } else {
         tokio::fs::remove_file(src).await
     }
+}
+
+/// 是真实目录（`symlink_metadata` 判定：指向目录的符号链接不算）。
+async fn is_real_dir(p: &Path) -> bool {
+    tokio::fs::symlink_metadata(p)
+        .await
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
 type IoFuture<'a> =

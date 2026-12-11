@@ -263,6 +263,71 @@ fn a_successful_move_puts_the_payload_in_exactly_one_place() {
     assert_eq!(std::fs::read(src.join("b.txt")).expect("b"), b"BBB");
 }
 
+/// 门禁：「覆盖」移动一个目录到已有的**非空**同名目录 → 合并进去（同名项被覆盖、目标独有的项
+/// 保留），源整个消失，其余条目一个不动。
+///
+/// 回归来历：`move_path` 收紧为「只在跨文件系统时才退回复制」后，rename 遇到非空目标目录报
+/// ENOTEMPTY（Windows 上任何已存在目录都失败），选了「覆盖」的移动直接失败；而本机「覆盖」复制
+/// 仍是合并、0.30.4 的本机移动也是合并。修法是 `copy_move` 动手前按目录结构走 `merge_move_dir`。
+#[test]
+fn overwrite_moving_a_dir_onto_a_same_named_dir_merges_into_it() {
+    let tmp = TmpDir::new("ds-mergemove");
+    let src = tmp.0.join("src");
+    let dst = tmp.0.join("dst");
+    std::fs::create_dir_all(src.join("proj/sub")).expect("mkdir src/proj/sub");
+    std::fs::write(src.join("proj/a.txt"), b"NEW").expect("w a");
+    std::fs::write(src.join("proj/only_src.txt"), b"S").expect("w only_src");
+    std::fs::write(src.join("proj/sub/inner.txt"), b"IN").expect("w inner");
+    std::fs::write(src.join("other.txt"), b"UNRELATED").expect("w other");
+    std::fs::create_dir_all(dst.join("proj")).expect("mkdir dst/proj");
+    std::fs::write(dst.join("proj/a.txt"), b"OLD").expect("w old a");
+    std::fs::write(dst.join("proj/only_dst.txt"), b"D").expect("w only_dst");
+    std::fs::write(dst.join("keepme"), b"MUST SURVIVE").expect("w keep");
+    let before = snapshot(&tmp.0);
+
+    run_copy_move(&[src.join("proj")], &dst, true, ConflictPolicy::Overwrite);
+
+    assert_only_changed(&before, &snapshot(&tmp.0), &["src/proj", "dst/proj"]);
+    assert_eq!(std::fs::read(dst.join("proj/a.txt")).expect("a"), b"NEW", "同名项应被覆盖");
+    assert_eq!(std::fs::read(dst.join("proj/only_src.txt")).expect("only_src"), b"S");
+    assert_eq!(std::fs::read(dst.join("proj/sub/inner.txt")).expect("inner"), b"IN");
+    assert_eq!(
+        std::fs::read(dst.join("proj/only_dst.txt")).expect("目标独有的项必须保留"),
+        b"D"
+    );
+    assert!(!src.join("proj").exists(), "源还在——这是复制不是移动");
+}
+
+/// 钉子不是门禁（修复前 rename 直接失败，这条照样通过）：合并途中复制失败时**源必须原封不动**，
+/// 钉住 `merge_move_dir` 「先复制全部、成功后才删源」的顺序——谁把删源挪到复制前面，这条就炸。
+/// 用 FIFO 让 `copy_recursive` 必然失败；不走 `snapshot`，它会去读 FIFO 而卡死。
+#[cfg(unix)]
+#[test]
+fn a_failed_merge_move_never_loses_the_source() {
+    let tmp = TmpDir::new("ds-mergefail");
+    let src = tmp.0.join("src");
+    let dst = tmp.0.join("dst");
+    std::fs::create_dir_all(src.join("proj")).expect("mkdir src/proj");
+    std::fs::write(src.join("proj/a.txt"), b"PAYLOAD").expect("w a");
+    let fifo = std::ffi::CString::new(src.join("proj/pipe").to_string_lossy().into_owned())
+        .expect("cstring");
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
+    std::fs::create_dir_all(dst.join("proj")).expect("mkdir dst/proj");
+    std::fs::write(dst.join("proj/b.txt"), b"B").expect("w b");
+
+    run_copy_move(&[src.join("proj")], &dst, true, ConflictPolicy::Overwrite);
+
+    assert_eq!(
+        std::fs::read(src.join("proj/a.txt")).expect("合并失败后源必须还在"),
+        b"PAYLOAD"
+    );
+    assert!(
+        std::fs::symlink_metadata(src.join("proj/pipe")).is_ok(),
+        "源里的特殊项也不能少"
+    );
+    assert_eq!(std::fs::read(dst.join("proj/b.txt")).expect("b"), b"B");
+}
+
 /// 跳过策略下的移动：既然跳过了，**源必须原封不动**，目标也不能被改。
 /// 这里曾经踩过：前端在拖拽那一刻就乐观地把项从源目录列表里删了，跳过时若不刷新源目录，
 /// 用户看到的就是「从源目录消失了、目标目录里也没有」——和数据丢失长得一模一样。

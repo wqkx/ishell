@@ -448,13 +448,24 @@ pub(super) async fn download(
                 .await?;
             }
             if let Some(stage) = &stage_dir {
+                // 换入前先解除守卫，理由同压缩路径（见 `download_dir_compressed` 换入处）：取消会在
+                // select 里丢弃本 future，却停不下已启动的 `spawn_blocking` 换入线程；守卫若仍武装，
+                // Drop 的 `remove_dir_all(stage)` 会与 `place_extracted_dir` 的两次 rename 并发——
+                // Linux 上 remove_dir_all 持目录 fd 继续删，刚换入的新目录被删掉一半、旧目录的备份
+                // 又被换入线程删掉，新旧两份都丢。
+                // 换入失败时改由换入线程自己清理暂存目录：同一线程顺序执行，无竞态；且
+                // `place_extracted_dir` 返回 Err 时暂存目录必然尚未换入目标（旧内容已还原或仍在备份里）。
+                stage_guard.0 = None;
                 let stage_owned = stage.clone();
                 let target_owned = std::path::PathBuf::from(&local);
                 tokio::task::spawn_blocking(move || {
-                    place_extracted_dir(&stage_owned, &target_owned)
+                    let placed = place_extracted_dir(&stage_owned, &target_owned);
+                    if placed.is_err() {
+                        let _ = std::fs::remove_dir_all(&stage_owned);
+                    }
+                    placed
                 })
                 .await??;
-                stage_guard.0 = None;
             }
             Ok::<(), anyhow::Error>(())
         }
