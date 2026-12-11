@@ -298,6 +298,37 @@ fn overwrite_moving_a_dir_onto_a_same_named_dir_merges_into_it() {
     assert!(!src.join("proj").exists(), "源还在——这是复制不是移动");
 }
 
+/// 门禁：「覆盖」移动一个目录到同盘已有的**空**同名目录 → 直接 rename：原子、瞬间完成、保留源的
+/// 元数据。修复前一律走合并（整棵树复制一遍再删源）：大目录要双倍空间和与数据量成正比的时间，
+/// 还丢 mtime。用 inode 判断是不是 rename（复制出来的目录是新 inode）。
+/// 反向对照：去掉 `merge_move_dir` 里的 rename 捷径，inode 断言挂。
+#[cfg(unix)]
+#[test]
+fn overwrite_moving_a_dir_onto_an_empty_same_named_dir_is_a_plain_rename() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = TmpDir::new("ds-mergerename");
+    let src = tmp.0.join("src");
+    let dst = tmp.0.join("dst");
+    std::fs::create_dir_all(src.join("proj/sub")).expect("mkdir src/proj/sub");
+    std::fs::write(src.join("proj/sub/inner.txt"), b"IN").expect("w inner");
+    std::fs::write(src.join("other.txt"), b"UNRELATED").expect("w other");
+    std::fs::create_dir_all(dst.join("proj")).expect("mkdir dst/proj (empty)");
+    std::fs::write(dst.join("keepme"), b"MUST SURVIVE").expect("w keep");
+    let src_ino = std::fs::metadata(src.join("proj")).expect("stat src").ino();
+    let before = snapshot(&tmp.0);
+
+    run_copy_move(&[src.join("proj")], &dst, true, ConflictPolicy::Overwrite);
+
+    assert_only_changed(&before, &snapshot(&tmp.0), &["src/proj", "dst/proj"]);
+    assert_eq!(std::fs::read(dst.join("proj/sub/inner.txt")).expect("inner"), b"IN");
+    assert!(!src.join("proj").exists(), "源还在——这是复制不是移动");
+    assert_eq!(
+        std::fs::metadata(dst.join("proj")).expect("stat dst").ino(),
+        src_ino,
+        "目标是空目录时应直接 rename，而不是复制一遍再删源"
+    );
+}
+
 /// 钉子不是门禁（修复前 rename 直接失败，这条照样通过）：合并途中复制失败时**源必须原封不动**，
 /// 钉住 `merge_move_dir` 「先复制全部、成功后才删源」的顺序——谁把删源挪到复制前面，这条就炸。
 /// 用 FIFO 让 `copy_recursive` 必然失败；不走 `snapshot`，它会去读 FIFO 而卡死。

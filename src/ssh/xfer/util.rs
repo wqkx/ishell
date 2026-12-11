@@ -30,6 +30,9 @@ pub(super) fn extract_tar_gz(
     let mut report = ExtractReport::default();
     // 归档根条目 `./` 的 mode，全部条目解完后再补到 `dest` 上（见循环内与循环后的说明）。
     let mut root_mode: Option<u32> = None;
+    // 其余目录条目的 (落地路径, mode)，同样等全部条目解完再设（见循环内 `unpack_in` 之后的说明）。
+    #[cfg(unix)]
+    let mut dir_modes: Vec<(std::path::PathBuf, u32)> = Vec::new();
     for entry in ar.entries()? {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             anyhow::bail!("{}", crate::i18n::tr("已取消", "Canceled"));
@@ -150,17 +153,80 @@ pub(super) fn extract_tar_gz(
                 }
             );
         }
+        // 目录条目：`unpack_in` 一建好目录就按归档设上权限（tar 0.4.46 `entry.rs`），而 tar-rs 自己的
+        // `Archive::unpack` 正是为此把目录推迟到最后（`archive.rs`："Delay any directory entries until
+        // the end … to ensure that directory permissions do not interfere with descendant
+        // extraction"）。这里是逐条解包：只读子目录（如 Go module cache 的 0555）会让紧随其后的子项
+        // 写不进去（非 root 用户）。所以当场先补上 u+rwx，记下归档里的 mode，全部解完再设回去。
+        #[cfg(unix)]
+        if entry_type.is_dir() {
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let on_disk = dest.join(&entry_path);
+                std::fs::set_permissions(
+                    &on_disk,
+                    std::fs::Permissions::from_mode((mode & 0o777) | 0o700),
+                )?;
+                dir_modes.push((on_disk, mode & 0o777));
+            }
+        }
     }
-    // 根目录权限必须最后补：只读根（如 0500）若在解包前设上，后续子项就写不进去了。
-    // 只取 rwx 位（`& 0o777`，不带 suid/sgid/sticky），取保守口径。
+    // 目录权限全部解完再设：由深到浅（父目录若连 x 都没有，先设它就进不去子目录了），根目录最后。
+    // 只取 rwx 位（`& 0o777`，不带 suid/sgid/sticky）——与 tar-rs 不保留权限时的口径一致。
     #[cfg(unix)]
-    if let Some(mode) = root_mode {
+    {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o777))?;
+        dir_modes.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+        for (p, mode) in &dir_modes {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(*mode))?;
+        }
+        if let Some(mode) = root_mode {
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o777))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = root_mode;
     Ok(report)
+}
+
+/// 删除 iShell 自己建的解包 / 暂存 / 备份目录树。按远端还原出来的只读目录（0500 的根、0555 的子目录）
+/// 会让 `remove_dir_all` 删不掉里面的东西——非 root 用户删子项要对父目录有写权限，删不掉的整份数据
+/// 就悄悄留在用户的目录里。先直接删；删不掉再给树里的真实目录补上 u+rwx、重试一次。
+/// 不跟随符号链接：只改这棵树里目录本身的权限。
+pub(super) fn remove_own_tree(path: &std::path::Path) -> std::io::Result<()> {
+    if std::fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    make_dirs_writable(path);
+    std::fs::remove_dir_all(path)
+}
+
+/// 给 `root` 及其下所有真实目录补上 u+rwx（迭代遍历，不递归调用，深树不爆栈）。
+#[cfg(unix)]
+fn make_dirs_writable(root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        // symlink_metadata：符号链接不算目录，不跟过去改别处的权限。
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(e.path());
+                }
+            }
+        }
+    }
 }
 
 /// 检查 `entry_path` 在 `dest` 下的所有已存在祖先组件是否包含符号链接。
@@ -569,12 +635,13 @@ pub(super) fn place_extracted_dir(
     std::fs::rename(target, &backup)?;
     match std::fs::rename(extracted, target) {
         Ok(()) => {
-            // 换上成功：清理备份（残留无害，失败忽略）。
+            // 换上成功：清理备份（失败忽略）。旧目标可能是只读目录（例如上次下载按远端还原的
+            // 0500），所以走 `remove_own_tree`：否则每覆盖一次就多留一份完整的旧副本。
             let is_dir = std::fs::symlink_metadata(&backup)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
             let _ = if is_dir {
-                std::fs::remove_dir_all(&backup)
+                remove_own_tree(&backup)
             } else {
                 std::fs::remove_file(&backup)
             };
@@ -931,6 +998,139 @@ mod tests {
         res.unwrap();
         assert_eq!(mode.unwrap(), 0o500, "根目录应还原为归档里 `./` 的权限");
         assert_eq!(content.unwrap(), b"inside");
+        cleanup.unwrap();
+    }
+
+    /// 写一个目录条目（`path` 不带结尾 `/`，tar-rs 会按目录类型补上）。
+    #[cfg(unix)]
+    fn append_dir<W: std::io::Write>(ar: &mut tar::Builder<W>, path: &str, mode: u32) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Directory);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_cksum();
+        ar.append_data(&mut h, path, std::io::empty()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn append_file<W: std::io::Write>(ar: &mut tar::Builder<W>, path: &str, data: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        ar.append_data(&mut h, path, data).unwrap();
+    }
+
+    /// 门禁（**只在非 root 下有效**，root 无视权限位；e5 上以普通用户跑）：归档里的只读子目录
+    /// （0555 / 0500）不能挡住紧随其后的子项。修复前逐条 `unpack_in` 在建好 `ro/` 时就设成 0555，
+    /// 写 `ro/f.txt` 报 EACCES，压缩下载整体失败、退回逐文件下载。同时钉住最终权限与归档一致。
+    /// 反向对照：去掉循环里「当场补 u+rwx」那一步，解包报错；去掉循环后「设回 mode」那一步，
+    /// 权限断言挂（目录停在 0755 / 0700）。
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_defers_read_only_subdir_modes_until_children_are_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ishell-test-tar-rosub-{}", rand_suffix()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tgz = tmp.join("a.tar.gz");
+        {
+            let f = std::fs::File::create(&tgz).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut ar = tar::Builder::new(gz);
+            append_dir(&mut ar, "ro", 0o555);
+            append_file(&mut ar, "ro/f.txt", b"F");
+            append_dir(&mut ar, "ro/deep", 0o500);
+            append_file(&mut ar, "ro/deep/g.txt", b"G");
+            ar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = tmp.join("out");
+        let res = super::extract_tar_gz(&tgz, &dest, None);
+        let mode = |p: &std::path::Path| {
+            std::fs::symlink_metadata(p).map(|m| m.permissions().mode() & 0o777).ok()
+        };
+        let (ro, deep) = (mode(&dest.join("ro")), mode(&dest.join("ro/deep")));
+        let f = std::fs::read(dest.join("ro/f.txt"));
+        let g = std::fs::read(dest.join("ro/deep/g.txt"));
+        // 先放开权限再断言，免得断言失败时留下删不掉的临时目录（父目录先放开，才进得去子目录）。
+        for p in [dest.join("ro"), dest.join("ro/deep")] {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+        }
+        let cleanup = std::fs::remove_dir_all(&tmp);
+        res.unwrap();
+        assert_eq!(ro, Some(0o555), "子目录权限应与归档一致");
+        assert_eq!(deep, Some(0o500), "子目录权限应与归档一致");
+        assert_eq!(f.unwrap(), b"F");
+        assert_eq!(g.unwrap(), b"G");
+        cleanup.unwrap();
+    }
+
+    /// 门禁（**只在非 root 下有效**）：「覆盖」下载到一个只读的旧目录（例如上次按远端还原成 0500）
+    /// 之后，旧目录的备份必须删干净。修复前 `remove_dir_all(备份)` 因备份根不可写而失败、错误被
+    /// 忽略，每覆盖一次就在用户目录里多留一份完整的 `.ishelldl-bak-*`。
+    /// 反向对照：把备份清理改回 `std::fs::remove_dir_all`，这条当场挂。
+    #[cfg(unix)]
+    #[test]
+    fn an_overwrite_onto_a_read_only_dir_leaves_no_backup_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ishell-test-place-ro-{}", rand_suffix()));
+        let target = tmp.join("data");
+        let extracted = tmp.join(".ishelldl-extract-x");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        std::fs::write(target.join("sub/old.txt"), b"OLD").unwrap();
+        std::fs::set_permissions(target.join("sub"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::write(extracted.join("new.txt"), b"NEW").unwrap();
+
+        let placed = super::place_extracted_dir(&extracted, &target);
+        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".ishelldl-bak-"))
+            .collect();
+        let new = std::fs::read(target.join("new.txt"));
+        // 断言前先放开残留备份的权限，免得失败时留下删不掉的临时目录。
+        for b in &leftovers {
+            super::make_dirs_writable(b);
+        }
+        let cleanup = std::fs::remove_dir_all(&tmp);
+        placed.unwrap();
+        assert!(leftovers.is_empty(), "残留了旧目录的备份：{leftovers:?}");
+        assert_eq!(new.unwrap(), b"NEW");
+        cleanup.unwrap();
+    }
+
+    /// 钉子不是门禁（修复前没有这个函数）：`remove_own_tree` 补权限时绝不跟随符号链接——树里一条
+    /// 指向外部只读目录的链接，删完之后外部目录的权限和内容都必须原样。
+    /// 反向对照：把 `make_dirs_writable` 里的 `symlink_metadata` 换成 `metadata`、`file_type` 换成
+    /// 跟随链接的判断，外部目录被改成 0700，这条当场挂。
+    #[cfg(unix)]
+    #[test]
+    fn remove_own_tree_never_touches_what_a_symlink_points_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ishell-test-rmtree-{}", rand_suffix()));
+        let tree = tmp.join("tree");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"KEEP").unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("link")).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let removed = super::remove_own_tree(&tree);
+        let outside_mode =
+            std::fs::symlink_metadata(&outside).map(|m| m.permissions().mode() & 0o777);
+        let keep = std::fs::read(outside.join("keep.txt"));
+        let _ = std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&tree, std::fs::Permissions::from_mode(0o755));
+        let cleanup = std::fs::remove_dir_all(&tmp);
+        removed.unwrap();
+        assert!(std::fs::symlink_metadata(&tree).is_err(), "树应已删除");
+        assert_eq!(outside_mode.unwrap(), 0o500, "链接指向的外部目录权限被改了");
+        assert_eq!(keep.unwrap(), b"KEEP");
         cleanup.unwrap();
     }
 

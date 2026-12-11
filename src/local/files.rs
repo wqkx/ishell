@@ -1317,12 +1317,21 @@ async fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// 而 `move_path` 只在跨文件系统时才退回复制——那条规则是有意的（其它 rename 失败都不该落进
 /// 「复制后删源」）。所以要不要合并由调用方在**动手之前**按目录结构决定，不事后猜错误码。
 /// 失败语义同跨盘移动：复制中途失败则源原封不动，目标可能已部分合并——数据只会多一份，不会丢。
+///
+/// 合并之前先试一次 rename：目标是**空**目录且同盘时它直接成功——原子、瞬间完成、保留源的
+/// mtime 与权限，不必把整棵树复制一遍再删（50GB 的目录就是 50GB 的复制和双倍占用）。rename 绝不会
+/// 替换非空目录（POSIX 规定；Windows 上任何已存在的目录都失败），失败时文件系统原样不动，于是
+/// 照旧合并：失败原因不用分辨，合并本来就是这里选定的做法，rename 只是它的捷径。
+/// 别名检查必须在 rename **之前**：`rename(a, a)` 在 POSIX 上是一个「成功」的空操作。
 async fn merge_move_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     if same_file_identity(src, dst).await {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "source and destination refer to the same filesystem entry",
         ));
+    }
+    if tokio::fs::rename(src, dst).await.is_ok() {
+        return Ok(());
     }
     copy_then_remove_source(src, dst).await
 }

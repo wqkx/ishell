@@ -17,7 +17,8 @@ mod download_io;
 use super::rand_hex;
 use super::util::{
     basename, bitmap_len, data_part_path, extract_tar_gz, local_nonexistent, part_path,
-    place_extracted_dir, xfer_backoff, ExtractReport, DL_CHUNK, DL_PARALLEL, XFER_RETRIES,
+    place_extracted_dir, remove_own_tree, xfer_backoff, ExtractReport, DL_CHUNK, DL_PARALLEL,
+    XFER_RETRIES,
 };
 
 /// Drop 时中止后台进度上报任务，避免传输被取消（future drop）后每 150ms 空转泄漏。
@@ -203,7 +204,7 @@ pub(super) async fn download_dir_compressed(
     let extract_result = tokio::task::spawn_blocking(move || {
         let res = extract_tar_gz(&tgz, &scratch_for_extract, Some(cancel_for_extract.as_ref()));
         if res.is_err() || cancel_for_extract.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_dir_all(&scratch_for_extract);
+            let _ = remove_own_tree(&scratch_for_extract);
         }
         res
     })
@@ -215,7 +216,7 @@ pub(super) async fn download_dir_compressed(
     let _ = std::fs::remove_file(&local_tgz);
     let report = extract_result?;
     if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = remove_own_tree(&scratch);
         anyhow::bail!("{}", crate::i18n::tr("已取消", "Canceled"));
     }
     // 换入阶段同样绝不把 `scratch` 挂在 `local_guard.dir` 上：取消丢弃 future 不能停止已启动的
@@ -331,7 +332,7 @@ pub(super) async fn download(
         impl Drop for StageDirGuard {
             fn drop(&mut self) {
                 if let Some(dir) = self.0.take() {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = remove_own_tree(&dir);
                 }
             }
         }
@@ -461,7 +462,7 @@ pub(super) async fn download(
                 tokio::task::spawn_blocking(move || {
                     let placed = place_extracted_dir(&stage_owned, &target_owned);
                     if placed.is_err() {
-                        let _ = std::fs::remove_dir_all(&stage_owned);
+                        let _ = remove_own_tree(&stage_owned);
                     }
                     placed
                 })
